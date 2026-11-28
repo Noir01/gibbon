@@ -1718,7 +1718,7 @@ emitTail isDev isVoidLoop tcoCtx venv fenv sortFns tl retTy n = case tl of
     pure $ [ind n ++ "if (" ++ emitTriv venv tst ++ ") {"] ++ cLines ++ [ind n ++ "} else {"] ++ eLines ++ [ind n ++ "}"]
 
   LetUnpackT bnds ptr bod -> do
-    let unpacks = [ ind n ++ emitTy ty ++ " " ++ cidStr v ++ " = *((" ++ emitTy ty ++ " *)" ++ cidStr ptr ++ " + " ++ show i ++ ");"
+    let unpacks = [ ind n ++ emitTy ty ++ " " ++ cidStr v ++ " = *((" ++ emitTy ty ++ " *)((char *)" ++ cidStr ptr ++ " + " ++ show (i * 8) ++ "));"
                   | ((v, ty), i) <- zip bnds [0 :: Int ..] ]
         venv' = M.fromList bnds `M.union` venv
     bod' <- emitTail isDev isVoidLoop tcoCtx venv' fenv sortFns bod retTy n
@@ -1727,7 +1727,7 @@ emitTail isDev isVoidLoop tcoCtx venv fenv sortFns tl retTy n = case tl of
   LetAllocT lhs vals bod -> do
     let sz = length vals * 8
         allocLine = ind n ++ "GibPtr " ++ cidStr lhs ++ " = (GibPtr)gib_alloc(" ++ show sz ++ ");"
-        writes = [ ind n ++ "*((" ++ emitTy ty ++ " *)" ++ cidStr lhs ++ " + " ++ show i ++ ") = " ++ emitTriv venv tr ++ ";"
+        writes = [ ind n ++ "*((" ++ emitTy ty ++ " *)((char *)" ++ cidStr lhs ++ " + " ++ show (i * 8) ++ ")) = " ++ emitTriv venv tr ++ ";"
                  | ((ty, tr), i) <- zip vals [0 :: Int ..] ]
         venv' = M.insert lhs PtrTy venv
     bod' <- emitTail isDev isVoidLoop tcoCtx venv' fenv sortFns bod retTy n

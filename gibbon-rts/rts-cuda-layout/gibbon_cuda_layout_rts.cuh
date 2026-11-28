@@ -332,6 +332,15 @@ static inline __host__ __device__ GibInt gib_cuda_vec_length(const GibVector *v)
     return v->upper - v->lower;
 }
 
+static inline bool gib_cuda_vecs_overlap(const GibVector *a, const GibVector *b) {
+    if (!a || !b || !a->data || !b->data) return false;
+    uintptr_t a0 = (uintptr_t)((const char *)a->data + a->lower * a->elt_size);
+    uintptr_t a1 = (uintptr_t)((const char *)a->data + a->upper * a->elt_size);
+    uintptr_t b0 = (uintptr_t)((const char *)b->data + b->lower * b->elt_size);
+    uintptr_t b1 = (uintptr_t)((const char *)b->data + b->upper * b->elt_size);
+    return (a0 < b1) && (b0 < a1);
+}
+
 template <typename S>
 static inline __device__ S gib_ldg_struct(const S *ptr) {
     S out;

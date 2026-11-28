@@ -1481,6 +1481,11 @@ emitVectorLoopKernelAndHost fenv gpuTrees flatFns sortFns FunDecl{funName, funAr
       endV  = vliEndParam vli
       venv  = M.fromList funArgs
       argsS = L.intercalate ", " [ emitTy t ++ " " ++ cidStr v | (v, t) <- funArgs ]
+      otherVecs = [ v | (v, VectorTy _) <- funArgs, v /= vliVecParam vli ]
+      noAliasCond = case otherVecs of
+        [] -> ""
+        vs -> " && " ++ L.intercalate " && "
+                [ "!gib_cuda_vecs_overlap(" ++ cidStr (vliVecParam vli) ++ ", " ++ cidStr ov ++ ")" | ov <- vs ]
       hostFallbackStepLines = emitTail False True Nothing venv fenv sortFns (vliStepBody vli) funRetTy 8
       hostBaseLines         = emitTail False False Nothing venv fenv sortFns (vliBaseRet vli) funRetTy 4
   fbStep <- hostFallbackStepLines
@@ -1554,7 +1559,7 @@ emitVectorLoopKernelAndHost fenv gpuTrees flatFns sortFns FunDecl{funName, funAr
         , ""
         , emitTy funRetTy ++ " " ++ cidStr funName ++ "(" ++ argsS ++ ") {"
         , "    GibInt _gib_n = " ++ cidStr endV ++ " - " ++ cidStr idxV ++ ";"
-        , "    if (_gib_n >= gib_cuda_threshold()) {"
+        , "    if (_gib_n >= gib_cuda_threshold()" ++ noAliasCond ++ ") {"
         , "        GibGpuLayoutMode _req_mode = gib_cuda_get_layout_mode();"
         , "        " ++ treeStruct ++ " _gib_gpu_tree = " ++ convFn ++ "(" ++ cidStr treeCurV ++ ", _req_mode);"
         , "        gib_cuda_prefetch_all();"
@@ -1596,7 +1601,7 @@ emitVectorLoopKernelAndHost fenv gpuTrees flatFns sortFns FunDecl{funName, funAr
         , ""
         , emitTy funRetTy ++ " " ++ cidStr funName ++ "(" ++ argsS ++ ") {"
         , "    GibInt _gib_n = " ++ cidStr endV ++ " - " ++ cidStr idxV ++ ";"
-        , "    if (_gib_n >= gib_cuda_threshold()) {"
+        , "    if (_gib_n >= gib_cuda_threshold()" ++ noAliasCond ++ ") {"
         , "        gib_cuda_prefetch_all();"
         , "        int _bs = gib_cuda_block_size();"
         , "        int _gs = (int)((_gib_n + _bs - 1) / _bs);"

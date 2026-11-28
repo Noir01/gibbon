@@ -33,6 +33,9 @@ static inline void gib_cuda_check(cudaError_t err, const char *ctx) {
 #define GIB_CUDA_MAX_SLABS 512
 #define GIB_CUDA_DEFAULT_SLAB_BYTES (64ULL * 1024ULL * 1024ULL)
 #define GIB_CUDA_SMEM_BYTES 49152ULL
+#ifndef GIB_CUDA_REC_STACK_DEPTH
+#define GIB_CUDA_REC_STACK_DEPTH 64
+#endif
 
 typedef struct {
     char  *base;
@@ -114,7 +117,7 @@ static inline size_t gib_cuda_smem_window(const char *p) {
     static int smem_enabled = -1;
     if (smem_enabled < 0) {
         const char *env = getenv("GIBBON_GPU_SMEM");
-        smem_enabled = (env != NULL && atoi(env) == 0) ? 0 : 1;
+        smem_enabled = (env != NULL && atoi(env) != 0) ? 1 : 0;
     }
     if (!smem_enabled || p == NULL) return 0;
     for (int i = 0; i < gib_cuda_num_slabs; i++) {
@@ -217,14 +220,73 @@ __host__ __device__ __forceinline__ const char *gib_smem_resolve(
 
 /* ============================================================================
  * Byte-safe unaligned packed memory accessors with shared-memory + __ldg()
+ * + aligned 32-bit funnel-shift loads
  * ============================================================================ */
 
-__host__ __device__ __forceinline__ GibPackedTag gib_cuda_read_tag(const char *p, GibSmemCtx ctx) {
-    const char *q = gib_smem_resolve(p, 1, ctx);
 #ifdef __CUDA_ARCH__
-    return (GibPackedTag)(q == p ? __ldg((const unsigned char *)q) : (unsigned char)(*q));
+__device__ __forceinline__ uint32_t gib_cuda_ld_u32_global(const char *p) {
+    uintptr_t a = (uintptr_t)p;
+    unsigned off = (unsigned)(a & 3ULL);
+    const uint32_t *base = (const uint32_t *)(a & ~3ULL);
+    if (off == 0) return __ldg(base);
+    uint32_t lo = __ldg(base);
+    uint32_t hi = __ldg(base + 1);
+    return __funnelshift_r(lo, hi, off << 3);
+}
+
+__device__ __forceinline__ uint64_t gib_cuda_ld_u64_global(const char *p) {
+    uintptr_t a = (uintptr_t)p;
+    unsigned off = (unsigned)(a & 3ULL);
+    const uint32_t *base = (const uint32_t *)(a & ~3ULL);
+    uint32_t w0 = __ldg(base);
+    uint32_t w1 = __ldg(base + 1);
+    if (off == 0) {
+        return ((uint64_t)w1 << 32) | (uint64_t)w0;
+    }
+    uint32_t w2 = __ldg(base + 2);
+    unsigned sh = off << 3;
+    uint32_t lo = __funnelshift_r(w0, w1, sh);
+    uint32_t hi = __funnelshift_r(w1, w2, sh);
+    return ((uint64_t)hi << 32) | (uint64_t)lo;
+}
+
+__device__ __forceinline__ uint32_t gib_cuda_ld_u32_smem(const char *smem_ptr) {
+    uintptr_t a = (uintptr_t)smem_ptr;
+    unsigned off = (unsigned)(a & 3ULL);
+    const uint32_t *base = (const uint32_t *)(a & ~3ULL);
+    if (off == 0) return base[0];
+    return __funnelshift_r(base[0], base[1], off << 3);
+}
+
+__device__ __forceinline__ uint64_t gib_cuda_ld_u64_smem(const char *smem_ptr) {
+    uintptr_t a = (uintptr_t)smem_ptr;
+    unsigned off = (unsigned)(a & 3ULL);
+    const uint32_t *base = (const uint32_t *)(a & ~3ULL);
+    uint32_t w0 = base[0];
+    uint32_t w1 = base[1];
+    if (off == 0) {
+        return ((uint64_t)w1 << 32) | (uint64_t)w0;
+    }
+    uint32_t w2 = base[2];
+    unsigned sh = off << 3;
+    uint32_t lo = __funnelshift_r(w0, w1, sh);
+    uint32_t hi = __funnelshift_r(w1, w2, sh);
+    return ((uint64_t)hi << 32) | (uint64_t)lo;
+}
+#endif
+
+__host__ __device__ __forceinline__ GibPackedTag gib_cuda_read_tag(const char *p, GibSmemCtx ctx) {
+#ifdef __CUDA_ARCH__
+    if (ctx.smem != NULL && p >= ctx.base) {
+        uintptr_t off = (uintptr_t)(p - ctx.base);
+        if (off < ctx.len) {
+            return (GibPackedTag)(unsigned char)(ctx.smem[off]);
+        }
+    }
+    return (GibPackedTag)__ldg((const unsigned char *)p);
 #else
-    return (GibPackedTag)(*q);
+    (void)ctx;
+    return (GibPackedTag)(*p);
 #endif
 }
 
@@ -233,10 +295,23 @@ __host__ __device__ __forceinline__ void gib_cuda_write_tag(char *p, GibPackedTa
 }
 
 __host__ __device__ __forceinline__ GibInt gib_cuda_read_int(const char *p, GibSmemCtx ctx) {
-    const char *q = gib_smem_resolve(p, sizeof(GibInt), ctx);
+#ifdef __CUDA_ARCH__
+    uint64_t bits;
+    if (ctx.smem != NULL && p >= ctx.base) {
+        uintptr_t off = (uintptr_t)(p - ctx.base);
+        if (off <= ctx.len && sizeof(GibInt) <= ctx.len - off) {
+            bits = gib_cuda_ld_u64_smem(ctx.smem + off);
+            return (GibInt)bits;
+        }
+    }
+    bits = gib_cuda_ld_u64_global(p);
+    return (GibInt)bits;
+#else
+    (void)ctx;
     GibInt v;
-    memcpy(&v, q, sizeof(GibInt));
+    memcpy(&v, p, sizeof(GibInt));
     return v;
+#endif
 }
 
 __host__ __device__ __forceinline__ void gib_cuda_write_int(char *p, GibInt v) {
@@ -244,10 +319,23 @@ __host__ __device__ __forceinline__ void gib_cuda_write_int(char *p, GibInt v) {
 }
 
 __host__ __device__ __forceinline__ GibFloat gib_cuda_read_float(const char *p, GibSmemCtx ctx) {
-    const char *q = gib_smem_resolve(p, sizeof(GibFloat), ctx);
+#ifdef __CUDA_ARCH__
+    uint32_t bits;
+    if (ctx.smem != NULL && p >= ctx.base) {
+        uintptr_t off = (uintptr_t)(p - ctx.base);
+        if (off <= ctx.len && sizeof(GibFloat) <= ctx.len - off) {
+            bits = gib_cuda_ld_u32_smem(ctx.smem + off);
+            return __uint_as_float(bits);
+        }
+    }
+    bits = gib_cuda_ld_u32_global(p);
+    return __uint_as_float(bits);
+#else
+    (void)ctx;
     GibFloat v;
-    memcpy(&v, q, sizeof(GibFloat));
+    memcpy(&v, p, sizeof(GibFloat));
     return v;
+#endif
 }
 
 __host__ __device__ __forceinline__ void gib_cuda_write_float(char *p, GibFloat v) {
@@ -255,8 +343,16 @@ __host__ __device__ __forceinline__ void gib_cuda_write_float(char *p, GibFloat 
 }
 
 __host__ __device__ __forceinline__ GibChar gib_cuda_read_char(const char *p, GibSmemCtx ctx) {
-    const char *q = gib_smem_resolve(p, 1, ctx);
-    return (GibChar)(*q);
+#ifdef __CUDA_ARCH__
+    if (ctx.smem != NULL && p >= ctx.base) {
+        uintptr_t off = (uintptr_t)(p - ctx.base);
+        if (off < ctx.len) return (GibChar)(ctx.smem[off]);
+    }
+    return (GibChar)__ldg((const char *)p);
+#else
+    (void)ctx;
+    return (GibChar)(*p);
+#endif
 }
 
 __host__ __device__ __forceinline__ void gib_cuda_write_char(char *p, GibChar v) {
@@ -264,10 +360,18 @@ __host__ __device__ __forceinline__ void gib_cuda_write_char(char *p, GibChar v)
 }
 
 __host__ __device__ __forceinline__ GibBool gib_cuda_read_bool(const char *p, GibSmemCtx ctx) {
-    const char *q = gib_smem_resolve(p, sizeof(GibBool), ctx);
+#ifdef __CUDA_ARCH__
+    if (ctx.smem != NULL && p >= ctx.base) {
+        uintptr_t off = (uintptr_t)(p - ctx.base);
+        if (off < ctx.len) return (GibBool)(ctx.smem[off]);
+    }
+    return (GibBool)__ldg((const unsigned char *)p);
+#else
+    (void)ctx;
     GibBool v;
-    memcpy(&v, q, sizeof(GibBool));
+    memcpy(&v, p, sizeof(GibBool));
     return v;
+#endif
 }
 
 __host__ __device__ __forceinline__ void gib_cuda_write_bool(char *p, GibBool v) {
@@ -286,10 +390,23 @@ __host__ __device__ __forceinline__ void gib_cuda_write_sym(char *p, GibSym v) {
 }
 
 __host__ __device__ __forceinline__ GibCursor gib_cuda_read_cursor(const char *p, GibSmemCtx ctx) {
-    const char *q = gib_smem_resolve(p, sizeof(GibCursor), ctx);
+#ifdef __CUDA_ARCH__
+    uint64_t bits;
+    if (ctx.smem != NULL && p >= ctx.base) {
+        uintptr_t off = (uintptr_t)(p - ctx.base);
+        if (off <= ctx.len && sizeof(GibCursor) <= ctx.len - off) {
+            bits = gib_cuda_ld_u64_smem(ctx.smem + off);
+            return (GibCursor)(uintptr_t)bits;
+        }
+    }
+    bits = gib_cuda_ld_u64_global(p);
+    return (GibCursor)(uintptr_t)bits;
+#else
+    (void)ctx;
     GibCursor v;
-    memcpy(&v, q, sizeof(GibCursor));
+    memcpy(&v, p, sizeof(GibCursor));
     return v;
+#endif
 }
 
 __host__ __device__ __forceinline__ void gib_cuda_write_cursor(char *p, GibCursor v) {
@@ -297,10 +414,23 @@ __host__ __device__ __forceinline__ void gib_cuda_write_cursor(char *p, GibCurso
 }
 
 __host__ __device__ __forceinline__ uintptr_t gib_cuda_read_tagged_cursor(const char *p, GibSmemCtx ctx) {
-    const char *q = gib_smem_resolve(p, sizeof(uintptr_t), ctx);
+#ifdef __CUDA_ARCH__
+    uint64_t bits;
+    if (ctx.smem != NULL && p >= ctx.base) {
+        uintptr_t off = (uintptr_t)(p - ctx.base);
+        if (off <= ctx.len && sizeof(uintptr_t) <= ctx.len - off) {
+            bits = gib_cuda_ld_u64_smem(ctx.smem + off);
+            return (uintptr_t)bits;
+        }
+    }
+    bits = gib_cuda_ld_u64_global(p);
+    return (uintptr_t)bits;
+#else
+    (void)ctx;
     uintptr_t v;
-    memcpy(&v, q, sizeof(uintptr_t));
+    memcpy(&v, p, sizeof(uintptr_t));
     return v;
+#endif
 }
 
 __host__ __device__ __forceinline__ void gib_cuda_write_tagged_cursor(char *p, uintptr_t v) {

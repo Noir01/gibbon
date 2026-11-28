@@ -475,14 +475,64 @@ emitInitInfoTable info_tbl =
        , "}"
        ]
 
+--------------------------------------------------------------------------------
+-- * Self-recursion analysis & continuation-stack conversion (TCO + non-tail)
+
+freeVarsTriv :: Triv -> S.Set Var
+freeVarsTriv tr = case tr of
+  VarTriv v    -> S.singleton v
+  ProdTriv ts  -> S.unions (map freeVarsTriv ts)
+  ProjTriv _ t -> freeVarsTriv t
+  _            -> S.empty
+
+freeVarsTail :: Tail -> S.Set Var
+freeVarsTail = go
+  where
+    go tl = case tl of
+      EndOfMain -> S.empty
+      RetValsT ts -> S.unions (map freeVarsTriv ts)
+      AssnValsT ls mb ->
+        let uses = S.unions [ freeVarsTriv tr | (_, _, tr) <- ls ]
+            defs = S.fromList [ v | (v, _, _) <- ls ]
+        in uses `S.union` maybe S.empty (\b -> go b S.\\ defs) mb
+      LetCallT _ bnds _ rnds b ->
+        S.unions (map freeVarsTriv rnds) `S.union` (go b S.\\ S.fromList (map fst bnds))
+      LetPrimCallT bnds _ rnds b ->
+        S.unions (map freeVarsTriv rnds) `S.union` (go b S.\\ S.fromList (map fst bnds))
+      LetTrivT (v, _, tr) b ->
+        freeVarsTriv tr `S.union` S.delete v (go b)
+      LetIfT bnds (tst, e1, e2) b ->
+        freeVarsTriv tst `S.union` go e1 `S.union` go e2
+        `S.union` (go b S.\\ S.fromList (map fst bnds))
+      LetUnpackT bnds ptr b ->
+        S.insert ptr (go b S.\\ S.fromList (map fst bnds))
+      LetAllocT lhs vals b ->
+        S.unions (map (freeVarsTriv . snd) vals) `S.union` S.delete lhs (go b)
+      LetAvailT _ b -> go b
+      IfT tst a b -> freeVarsTriv tst `S.union` go a `S.union` go b
+      ErrT _ -> S.empty
+      LetTimedT _ bnds t b ->
+        go t `S.union` (go b S.\\ S.fromList (map fst bnds))
+      Switch _ tr alts mb ->
+        let ls = case alts of TagAlts xs -> map snd xs; IntAlts xs -> map snd xs
+        in freeVarsTriv tr `S.union` S.unions (map go ls) `S.union` maybe S.empty go mb
+      TailCall _ rnds -> S.unions (map freeVarsTriv rnds)
+      Goto _ -> S.empty
+      LetArenaT v b -> S.delete v (go b)
+
+isTailSelfCall :: Var -> [(Var, Ty)] -> Var -> Tail -> Bool
+isTailSelfCall fn bnds ratr (RetValsT retTrivs) =
+  ratr == fn && map (VarTriv . fst) bnds == retTrivs
+isTailSelfCall _ _ _ _ = False
+
 -- | Check whether a function body contains at least one self-recursive tail call.
 hasSelfTailCall :: Var -> Tail -> Bool
 hasSelfTailCall fn = go
   where
     go tl = case tl of
       TailCall r _ -> r == fn
-      LetCallT False bnds r _ (RetValsT retTrivs)
-        | r == fn && map (VarTriv . fst) bnds == retTrivs -> True
+      LetCallT False bnds r _ bod
+        | isTailSelfCall fn bnds r bod -> True
       LetCallT _ _ _ _ b    -> go b
       LetPrimCallT _ _ _ b  -> go b
       LetTrivT _ b          -> go b
@@ -498,6 +548,183 @@ hasSelfTailCall fn = go
       _                     -> False
     anyAlts (TagAlts ls) = any (go . snd) ls
     anyAlts (IntAlts ls) = any (go . snd) ls
+
+-- | Check whether a function body contains at least one non-tail self-recursive call.
+hasNonTailSelfCall :: Var -> Tail -> Bool
+hasNonTailSelfCall fn = go
+  where
+    go tl = case tl of
+      LetCallT False bnds r _ bod
+        | r == fn && not (isTailSelfCall fn bnds r bod) -> True
+      LetCallT _ _ _ _ b    -> go b
+      LetPrimCallT _ _ _ b  -> go b
+      LetTrivT _ b          -> go b
+      LetIfT _ (_, a, c) b  -> go a || go c || go b
+      LetUnpackT _ _ b      -> go b
+      LetAllocT _ _ b       -> go b
+      LetAvailT _ b         -> go b
+      IfT _ a b             -> go a || go b
+      LetTimedT _ _ t b     -> go t || go b
+      Switch _ _ alts mb    -> anyAlts alts || maybe False go mb
+      LetArenaT _ b         -> go b
+      AssnValsT _ mb        -> maybe False go mb
+      _                     -> False
+    anyAlts (TagAlts ls) = any (go . snd) ls
+    anyAlts (IntAlts ls) = any (go . snd) ls
+
+-- | Check whether a function body contains any self-call at all.
+hasAnySelfCall :: Var -> Tail -> Bool
+hasAnySelfCall fn = go
+  where
+    go tl = case tl of
+      TailCall r _          -> r == fn
+      LetCallT _ _ r _ b    -> r == fn || go b
+      LetPrimCallT _ _ _ b  -> go b
+      LetTrivT _ b          -> go b
+      LetIfT _ (_, a, c) b  -> go a || go c || go b
+      LetUnpackT _ _ b      -> go b
+      LetAllocT _ _ b       -> go b
+      LetAvailT _ b         -> go b
+      IfT _ a b             -> go a || go b
+      LetTimedT _ _ t b     -> go t || go b
+      Switch _ _ alts mb    -> anyAlts alts || maybe False go mb
+      LetArenaT _ b         -> go b
+      AssnValsT _ mb        -> maybe False go mb
+      _                     -> False
+    anyAlts (TagAlts ls) = any (go . snd) ls
+    anyAlts (IntAlts ls) = any (go . snd) ls
+
+-- | Ensure a non-tail self-recursive function can be safely converted to an
+-- explicit continuation stack (no self-calls hidden inside LetIfT branches,
+-- LetTimedT, async calls, or Goto loops).
+canStackConvert :: Var -> Tail -> Bool
+canStackConvert fn = go
+  where
+    go tl = case tl of
+      EndOfMain             -> True
+      RetValsT _            -> True
+      AssnValsT _ mb        -> maybe True go mb
+      LetCallT True _ r _ _ | r == fn -> False
+      LetCallT _ _ _ _ b    -> go b
+      LetPrimCallT _ _ _ b  -> go b
+      LetTrivT _ b          -> go b
+      LetIfT _ (_, a, c) b  -> not (hasAnySelfCall fn a) && not (hasAnySelfCall fn c) && go b
+      LetUnpackT _ _ b      -> go b
+      LetAllocT _ _ b       -> go b
+      LetAvailT _ b         -> go b
+      IfT _ a b             -> go a && go b
+      ErrT _                -> True
+      LetTimedT{}           -> False
+      Switch _ _ alts mb    -> allAlts alts && maybe True go mb
+      TailCall _ _          -> True
+      Goto _                -> False
+      LetArenaT _ b         -> go b
+    allAlts (TagAlts ls) = all (go . snd) ls
+    allAlts (IntAlts ls) = all (go . snd) ls
+
+-- | Parameters passed identically at every self-recursive call site stay in
+-- registers and never need to be saved on the continuation stack or copied on jumps.
+computeInvariantParams :: Var -> [(Var, Ty)] -> Tail -> S.Set Var
+computeInvariantParams fn params body =
+  let paramNames = map fst params
+      allSelfRnds = collectRnds body
+      isInv (p, i) = all (\rnds -> length rnds > i && rnds !! i == VarTriv p) allSelfRnds
+  in S.fromList [ p | (p, i) <- zip paramNames [0 :: Int ..], isInv (p, i) ]
+  where
+    collectRnds tl = case tl of
+      TailCall r rnds       | r == fn -> [rnds]
+      LetCallT _ _ r rnds b | r == fn -> rnds : collectRnds b
+      LetCallT _ _ _ _ b    -> collectRnds b
+      LetPrimCallT _ _ _ b  -> collectRnds b
+      LetTrivT _ b          -> collectRnds b
+      LetIfT _ (_, a, c) b  -> collectRnds a ++ collectRnds c ++ collectRnds b
+      LetUnpackT _ _ b      -> collectRnds b
+      LetAllocT _ _ b       -> collectRnds b
+      LetAvailT _ b         -> collectRnds b
+      IfT _ a b             -> collectRnds a ++ collectRnds b
+      LetTimedT _ _ t b     -> collectRnds t ++ collectRnds b
+      Switch _ _ alts mb    -> concatMap collectRnds (altTails alts) ++ maybe [] collectRnds mb
+      LetArenaT _ b         -> collectRnds b
+      AssnValsT _ mb        -> maybe [] collectRnds mb
+      _                     -> []
+    altTails (TagAlts ls) = map snd ls
+    altTails (IntAlts ls) = map snd ls
+
+data ContInfo = ContInfo
+  { ciId   :: Int
+  , ciPath :: [Int]
+  , ciBnds :: [(Var, Ty)]
+  , ciLive :: [(Var, Ty)]
+  , ciBody :: Tail
+  , ciVEnv :: VEnv
+  }
+
+data RecPlan = RecPlan
+  { rpFn        :: Var
+  , rpParams    :: [(Var, Ty)]
+  , rpInvParams :: S.Set Var
+  , rpMutParams :: S.Set Var
+  , rpSiteMap   :: M.Map [Int] ContInfo
+  , rpConts     :: [ContInfo]
+  }
+
+data RecMode
+  = NoRec
+  | TcoOnly Var [(Var, Ty)] (S.Set Var)
+  | StackRec RecPlan
+
+splitSwitchAlts :: Alts -> Maybe Tail -> ([(String, Tail)], Tail)
+splitSwitchAlts alts mbDef = case mbDef of
+  Just d  -> (normAlts alts, d)
+  Nothing -> let xs = normAlts alts in (L.init xs, snd (last xs))
+
+buildRecPlan :: Var -> [(Var, Ty)] -> Tail -> RecPlan
+buildRecPlan fn params body =
+  let mutPs = S.fromList (map fst params) S.\\ invPs
+      (_, contsRev, siteMap) = go [] (M.fromList params) body (0, [], M.empty)
+      conts = reverse contsRev
+  in RecPlan fn params invPs mutPs siteMap conts
+  where
+    go path venv tl st@(nextId, acc, smap) = case tl of
+      LetCallT False bnds r _ bod
+        | r == fn && not (isTailSelfCall fn bnds r bod) ->
+            let bndSet = S.fromList (map fst bnds)
+                fv     = freeVarsTail bod S.\\ bndSet S.\\ invPs
+                live   = [ (v, venv M.! v) | v <- S.toList fv, M.member v venv ]
+                cVEnv  = M.fromList (bnds ++ live) `M.union` invEnv
+                ci     = ContInfo nextId (0 : path) bnds live bod cVEnv
+                st1    = (nextId + 1, ci : acc, M.insert path ci smap)
+            in go (0 : path) cVEnv bod st1
+      LetCallT _ bnds _ _ bod ->
+        go (0 : path) (M.fromList bnds `M.union` venv) bod st
+      LetPrimCallT bnds _ _ bod ->
+        go (0 : path) (M.fromList bnds `M.union` venv) bod st
+      LetTrivT (v, t, _) bod ->
+        go (0 : path) (M.insert v t venv) bod st
+      LetIfT bnds _ bod ->
+        go (0 : path) (M.fromList bnds `M.union` venv) bod st
+      LetUnpackT bnds _ bod ->
+        go (0 : path) (M.fromList bnds `M.union` venv) bod st
+      LetAllocT lhs _ bod ->
+        go (0 : path) (M.insert lhs CursorTy venv) bod st
+      LetAvailT _ bod ->
+        go (0 : path) venv bod st
+      LetArenaT v bod ->
+        go (0 : path) (M.insert v ArenaTy venv) bod st
+      AssnValsT ls (Just bod) ->
+        go (0 : path) (M.fromList [(v, t) | (v, t, _) <- ls] `M.union` venv) bod st
+      IfT _ con els ->
+        let st1 = go (1 : path) venv con st
+        in go (2 : path) venv els st1
+      Switch _ _ alts mbDef ->
+        let (casesList, defTail) = splitSwitchAlts alts mbDef
+            st1 = foldl (\s ((_, t), i) -> go ((10 + i) : path) venv t s)
+                        st (zip casesList [0 :: Int ..])
+        in go (9 : path) venv defTail st1
+      _ -> st
+
+    invPs = computeInvariantParams fn params body
+    invEnv = M.fromList [ (p, t) | (p, t) <- params, S.member p invPs ]
 
 -- | Pick the primary packed-tree CursorTy parameter of a vector loop (if any),
 -- skipping Gibbon's region-end cursor (`end_r*`).
@@ -531,7 +758,6 @@ emitFunProto devSmemFns sortFns vecLoops (FunDecl nam args retTy _ _) =
 
 type VEnv = M.Map Var Ty
 type FEnv = M.Map Var ([Ty], Ty)
-type TcoCtx = Maybe (Var, [(Var, Ty)])
 
 emitFunDef :: FEnv -> S.Set Var -> S.Set Var -> M.Map Var VectorLoopSpec -> FunDecl -> PassM String
 emitFunDef fenv devSmemFns sortFns vecLoops fd@(FunDecl nam args retTy tal _) = do
@@ -551,12 +777,17 @@ emitFunDef fenv devSmemFns sortFns vecLoops fd@(FunDecl nam args retTy tal _) = 
                     ++ ["size_t _gib_smem_len" | hasTree]
           idxS    = cidStr (vlsIdxParam vls)
           endS    = cidStr (vlsEndParam vls)
-      kBody <- emitTail True True Nothing devSmemFns venv fenv sortFns (vlsStepTail vls) (ProdTy []) 4
+      kBody <- emitTail True True NoRec [] devSmemFns venv fenv sortFns (vlsStepTail vls) (ProdTy []) 4
       let smemSetup = case mTree of
             Just tc ->
-              [ "    __shared__ __align__(16) char _gib_smem[GIB_CUDA_SMEM_BYTES];"
-              , "    gib_cuda_smem_load(_gib_smem, " ++ cidStr tc ++ ", _gib_smem_len);"
-              , "    GibSmemCtx _gib_sctx = { " ++ cidStr tc ++ ", _gib_smem_len, _gib_smem };"
+              [ "    extern __shared__ __align__(16) char _gib_smem[];"
+              , "    GibSmemCtx _gib_sctx = gib_smem_empty();"
+              , "    if (_gib_smem_len > 0) {"
+              , "        gib_cuda_smem_load(_gib_smem, " ++ cidStr tc ++ ", _gib_smem_len);"
+              , "        _gib_sctx.base = " ++ cidStr tc ++ ";"
+              , "        _gib_sctx.len  = _gib_smem_len;"
+              , "        _gib_sctx.smem = _gib_smem;"
+              , "    }"
               ]
             Nothing ->
               [ "    GibSmemCtx _gib_sctx = gib_smem_empty();" ]
@@ -568,10 +799,14 @@ emitFunDef fenv devSmemFns sortFns vecLoops fd@(FunDecl nam args retTy tal _) = 
             ] ++ kBody ++
             [ "}" ]
 
-      cpuBody <- emitTail False True Nothing devSmemFns venv fenv sortFns (vlsStepTail vls) (ProdTy []) 8
+      cpuBody <- emitTail False True NoRec [] devSmemFns venv fenv sortFns (vlsStepTail vls) (ProdTy []) 8
       let smemArgDecl = case mTree of
-            Just tc -> ["        size_t _gib_smem_len = gib_cuda_smem_window(" ++ cidStr tc ++ ");"]
-            Nothing -> []
+            Just tc ->
+              [ "        size_t _gib_smem_len = gib_cuda_smem_window(" ++ cidStr tc ++ ");"
+              , "        size_t _gib_smem_bytes = _gib_smem_len > 0 ? ((_gib_smem_len + 15ULL) & ~15ULL) : 0;"
+              ]
+            Nothing ->
+              [ "        size_t _gib_smem_bytes = 0;" ]
           callArgs = L.intercalate ", " ([ cidStr v | (v, _) <- args ] ++ ["_gib_smem_len" | hasTree])
           retExpr  = case vlsBaseRet vls of
                        [tr] -> emitTriv venv tr
@@ -584,7 +819,7 @@ emitFunDef fenv devSmemFns sortFns vecLoops fd@(FunDecl nam args retTy tal _) = 
             ] ++ smemArgDecl ++
             [ "        int _gib_bs = gib_cuda_get_block_size();"
             , "        int _gib_grid = (int)((_gib_n + _gib_bs - 1) / _gib_bs);"
-            , "        " ++ cidStr nam ++ "_cuda_kernel<<<_gib_grid, _gib_bs>>>(" ++ callArgs ++ ");"
+            , "        " ++ cidStr nam ++ "_cuda_kernel<<<_gib_grid, _gib_bs, _gib_smem_bytes>>>(" ++ callArgs ++ ");"
             , "        gib_cuda_check(cudaGetLastError(), \"" ++ cidStr nam ++ "_cuda_kernel\");"
             , "        gib_cuda_check(cudaDeviceSynchronize(), \"" ++ cidStr nam ++ "_cuda_kernel\");"
             , "        " ++ idxS ++ " = " ++ endS ++ ";"
@@ -599,11 +834,19 @@ emitFunDef fenv devSmemFns sortFns vecLoops fd@(FunDecl nam args retTy tal _) = 
       pure (kernStr ++ "\n" ++ hostStr)
 
     Nothing -> do
-      let useTco = isDev && hasSelfTailCall nam tal
-          tcoCtx = if useTco then Just (nam, args) else Nothing
-      bodyLines <- emitTail isDev False tcoCtx devSmemFns venv fenv sortFns tal retTy 4
-      let tcoLabel = if useTco then ["__gib_tco_loop: ;"] else []
-          fnStr = unlines $
+      let useStack = isDev && hasNonTailSelfCall nam tal && canStackConvert nam tal
+          useTco   = not useStack && isDev && hasSelfTailCall nam tal
+      fnStr <- if useStack
+        then do
+          let rp = buildRecPlan nam args tal
+          emitStackRecFun qual nam' params retTy rp devSmemFns venv fenv sortFns tal
+        else do
+          let recMode = if useTco
+                        then TcoOnly nam args (computeInvariantParams nam args tal)
+                        else NoRec
+          bodyLines <- emitTail isDev False recMode [] devSmemFns venv fenv sortFns tal retTy 4
+          let tcoLabel = if useTco then ["__gib_tco_loop: ;"] else []
+          pure $ unlines $
             [ qual ++ emitTy retTy ++ " " ++ cidStr nam' ++ "(" ++ params ++ ") {" ]
             ++ tcoLabel ++ bodyLines ++
             [ "}" ]
@@ -611,6 +854,73 @@ emitFunDef fenv devSmemFns sortFns vecLoops fd@(FunDecl nam args retTy tal _) = 
                  then pure ("\n" ++ emitSortWrapper fd)
                  else pure ""
       pure (fnStr ++ sortStr)
+
+-- | Emit a non-tail self-recursive __host__ __device__ function as a zero-recursion
+-- iterative state machine with a compact per-thread continuation stack.
+emitStackRecFun :: String -> Var -> String -> Ty -> RecPlan
+                -> S.Set Var -> VEnv -> FEnv -> S.Set Var -> Tail -> PassM String
+emitStackRecFun qual nam' params retTy rp devSmemFns venv fenv sortFns tal = do
+  let conts      = rpConts rp
+      hasPayload = any (not . null . ciLive) conts
+      multiCont  = length conts > 1
+      unionFields =
+        [ "        struct { "
+          ++ L.intercalate " " [ emitTy t ++ " f" ++ show j ++ ";" | ((_, t), j) <- zip (ciLive ci) [0 :: Int ..] ]
+          ++ " } c" ++ show (ciId ci) ++ ";"
+        | ci <- conts, not (null (ciLive ci))
+        ]
+      stkDecl = if hasPayload
+                then [ "    union {" ] ++ unionFields ++ [ "    } _gib_stk[GIB_CUDA_REC_STACK_DEPTH];" ]
+                else []
+      tagDecl = if multiCont
+                then [ "    uint8_t _gib_tags[GIB_CUDA_REC_STACK_DEPTH];" ]
+                else []
+      recMode = StackRec rp
+
+  mainBody <- emitTail True False recMode [] devSmemFns venv fenv sortFns tal retTy 4
+
+  let emitContResume n ci = do
+        let mutPs = rpMutParams rp
+            bindVar (v, t) rhs =
+              if S.member v mutPs
+              then ind n ++ cidStr v ++ " = " ++ rhs ++ ";"
+              else ind n ++ emitTy t ++ " " ++ cidStr v ++ " = " ++ rhs ++ ";"
+            unpackRet = case ciBnds ci of
+              [] -> []
+              [(v, t)] -> case retTy of
+                ProdTy [_] -> [bindVar (v, t) "_gib_ret.field0"]
+                _          -> [bindVar (v, t) "_gib_ret"]
+              bs -> [ bindVar (v, t) ("_gib_ret.field" ++ show i)
+                    | ((v, t), i) <- zip bs [0 :: Int ..] ]
+            restoreLive =
+              [ bindVar (v, t) ("_gib_stk[_gib_sp].c" ++ show (ciId ci) ++ ".f" ++ show j)
+              | ((v, t), j) <- zip (ciLive ci) [0 :: Int ..] ]
+        cBody <- emitTail True False recMode (ciPath ci) devSmemFns (ciVEnv ci) fenv sortFns (ciBody ci) retTy n
+        pure (unpackRet ++ restoreLive ++ cBody)
+
+  dispatchLines <- case conts of
+    [singleCi] -> emitContResume 4 singleCi
+    _ -> do
+      cases <- concat <$> mapM (\ci -> do
+        ls <- emitContResume 12 ci
+        pure $ [ "        case " ++ show (ciId ci) ++ ": {" ] ++ ls ++ [ "            break;", "        }" ]
+        ) conts
+      pure $ [ "    switch (_gib_tags[_gib_sp]) {" ] ++ cases ++ [ "    }" ]
+
+  pure $ unlines $
+    [ qual ++ emitTy retTy ++ " " ++ cidStr nam' ++ "(" ++ params ++ ") {" ]
+    ++ stkDecl ++ tagDecl ++
+    [ "    int _gib_sp = 0;"
+    , "    " ++ emitTy retTy ++ " _gib_ret;"
+    , "__gib_rec_loop: ;"
+    ] ++ mainBody ++
+    [ "__gib_rec_ret: ;"
+    , "    if (_gib_sp == 0) return _gib_ret;"
+    , "    --_gib_sp;"
+    ] ++ dispatchLines ++
+    [ "    return _gib_ret;"
+    , "}"
+    ]
 
 emitSortWrapper :: FunDecl -> String
 emitSortWrapper (FunDecl nam args _ _ _) =
@@ -627,7 +937,7 @@ emitSortWrapper (FunDecl nam args _ _ _) =
 emitMain :: Config -> FEnv -> S.Set Var -> Maybe MainExp -> PassM String
 emitMain _cfg fenv devSmemFns mtal = do
   body <- case mtal of
-            Just (PrintExp t) -> emitTail False False Nothing devSmemFns M.empty fenv S.empty t IntTy 4
+            Just (PrintExp t) -> emitTail False False NoRec [] devSmemFns M.empty fenv S.empty t IntTy 4
             Nothing           -> pure []
   pure $ unlines $
     [ "int main(int argc, char **argv) {"
@@ -664,45 +974,63 @@ emitTriv venv tr = case tr of
 ind :: Int -> String
 ind n = replicate n ' '
 
-emitTcoJump :: VEnv -> [(Var, Ty)] -> [Triv] -> Int -> [String]
-emitTcoJump venv params rnds n =
-  let tmps = [ ind (n+4) ++ emitTy t ++ " _tco_" ++ show i ++ " = " ++ emitTriv venv r ++ ";"
-             | ((_p, t), r, i) <- zip3 params rnds [0 :: Int ..] ]
-      asns = [ ind (n+4) ++ cidStr p ++ " = _tco_" ++ show i ++ ";"
-             | ((p, _t), i) <- zip params [0 :: Int ..] ]
-  in [ind n ++ "{"] ++ tmps ++ asns ++ [ind (n+4) ++ "goto __gib_tco_loop;", ind n ++ "}"]
+emitRecJump :: VEnv -> [(Var, Ty)] -> S.Set Var -> [Triv] -> String -> Int -> [String]
+emitRecJump venv params invPs rnds lbl n =
+  let mutTriples = [ (p, t, r, i)
+                   | ((p, t), r, i) <- zip3 params rnds [0 :: Int ..]
+                   , not (S.member p invPs) ]
+      tmps = [ ind (n+4) ++ emitTy t ++ " _rec_" ++ show i ++ " = " ++ emitTriv venv r ++ ";"
+             | (_p, t, r, i) <- mutTriples ]
+      asns = [ ind (n+4) ++ cidStr p ++ " = _rec_" ++ show i ++ ";"
+             | (p, _t, _r, i) <- mutTriples ]
+  in [ind n ++ "{"] ++ tmps ++ asns ++ [ind (n+4) ++ "goto " ++ lbl ++ ";", ind n ++ "}"]
 
-emitTail :: Bool -> Bool -> TcoCtx -> S.Set Var -> VEnv -> FEnv -> S.Set Var -> Tail -> Ty -> Int -> PassM [String]
-emitTail isDev isVoidLoop tcoCtx devSmemFns venv fenv sortFns tl retTy n = case tl of
+emitReturn :: RecMode -> Bool -> Bool -> VEnv -> Ty -> [Triv] -> Int -> [String]
+emitReturn recMode isDev isVoidLoop venv retTy ts n =
+  let retStmt expr = case recMode of
+        StackRec _ -> [ind n ++ "_gib_ret = " ++ expr ++ ";", ind n ++ "goto __gib_rec_ret;"]
+        _          -> [ind n ++ "return " ++ expr ++ ";"]
+  in case ts of
+       [] ->
+         if isVoidLoop
+         then if isDev then [ind n ++ "return;"] else []
+         else retStmt "0"
+       [tr] -> case retTy of
+         ProdTy []  -> retStmt "0"
+         ProdTy [_] -> retStmt (emitTy retTy ++ "{" ++ emitTriv venv tr ++ "}")
+         _          -> retStmt (emitTriv venv tr)
+       _ ->
+         retStmt (emitTy retTy ++ "{" ++ L.intercalate ", " (map (emitTriv venv) ts) ++ "}")
+
+emitTail :: Bool -> Bool -> RecMode -> [Int] -> S.Set Var -> VEnv -> FEnv -> S.Set Var -> Tail -> Ty -> Int -> PassM [String]
+emitTail isDev isVoidLoop recMode path devSmemFns venv fenv sortFns tl retTy n = case tl of
   EndOfMain -> pure []
 
-  RetValsT [] ->
-    if isVoidLoop
-    then pure (if isDev then [ind n ++ "return;"] else [])
-    else pure [ind n ++ "return 0;"]
-
-  RetValsT [tr] ->
-    case retTy of
-      ProdTy [] -> pure [ind n ++ "return 0;"]
-      ProdTy [_] -> pure [ind n ++ "return " ++ emitTy retTy ++ "{" ++ emitTriv venv tr ++ "};"]
-      _ -> pure [ind n ++ "return " ++ emitTriv venv tr ++ ";"]
-
   RetValsT ts ->
-    pure [ind n ++ "return " ++ emitTy retTy ++ "{" ++ L.intercalate ", " (map (emitTriv venv) ts) ++ "};"]
+    pure (emitReturn recMode isDev isVoidLoop venv retTy ts n)
 
   AssnValsT ls mb -> do
     let assns = [ ind n ++ cidStr vr ++ " = " ++ emitTriv venv tr ++ ";" | (vr, _ty, tr) <- ls ]
     case mb of
       Just bod -> do
         let venv' = M.fromList [(v, t) | (v, t, _) <- ls] `M.union` venv
-        bod' <- emitTail isDev isVoidLoop tcoCtx devSmemFns venv' fenv sortFns bod retTy n
+        bod' <- emitTail isDev isVoidLoop recMode (0 : path) devSmemFns venv' fenv sortFns bod retTy n
         pure (assns ++ bod')
       Nothing -> pure assns
 
   TailCall fn rnds ->
-    case tcoCtx of
-      Just (tcoFn, tcoParams) | fn == tcoFn ->
-        pure (emitTcoJump venv tcoParams rnds n)
+    case recMode of
+      TcoOnly tcoFn tcoParams invPs | fn == tcoFn ->
+        pure (emitRecJump venv tcoParams invPs rnds "__gib_tco_loop" n)
+      StackRec rp | fn == rpFn rp ->
+        pure (emitRecJump venv (rpParams rp) (rpInvParams rp) rnds "__gib_rec_loop" n)
+      StackRec _ ->
+        let smemArg = if S.member fn devSmemFns
+                      then [if isDev then "_gib_sctx" else "gib_smem_empty()"]
+                      else []
+            argsStr = L.intercalate ", " (map (emitTriv venv) rnds ++ smemArg)
+        in pure [ ind n ++ "_gib_ret = " ++ cidStr fn ++ "(" ++ argsStr ++ ");"
+                , ind n ++ "goto __gib_rec_ret;" ]
       _ ->
         let smemArg = if S.member fn devSmemFns
                       then [if isDev then "_gib_sctx" else "gib_smem_empty()"]
@@ -719,18 +1047,18 @@ emitTail isDev isVoidLoop tcoCtx devSmemFns venv fenv sortFns tl retTy n = case 
     else pure [ind n ++ "printf(\"%s\\n\", " ++ show s ++ ");", ind n ++ "exit(1);"]
 
   IfT tst con els -> do
-    c' <- emitTail isDev isVoidLoop tcoCtx devSmemFns venv fenv sortFns con retTy (n + 4)
-    e' <- emitTail isDev isVoidLoop tcoCtx devSmemFns venv fenv sortFns els retTy (n + 4)
+    c' <- emitTail isDev isVoidLoop recMode (1 : path) devSmemFns venv fenv sortFns con retTy (n + 4)
+    e' <- emitTail isDev isVoidLoop recMode (2 : path) devSmemFns venv fenv sortFns els retTy (n + 4)
     pure $ [ind n ++ "if (" ++ emitTriv venv tst ++ ") {"] ++ c' ++
            [ind n ++ "} else {"] ++ e' ++ [ind n ++ "}"]
 
   LetTrivT (vr, rty, rhs) bod -> do
     let venv' = M.insert vr rty venv
-    bod' <- emitTail isDev isVoidLoop tcoCtx devSmemFns venv' fenv sortFns bod retTy n
+    bod' <- emitTail isDev isVoidLoop recMode (0 : path) devSmemFns venv' fenv sortFns bod retTy n
     pure $ (ind n ++ emitTy rty ++ " " ++ cidStr vr ++ " = (" ++ emitTy rty ++ ")(" ++ emitTriv venv rhs ++ ");") : bod'
 
   LetArenaT vr bod -> do
-    bod' <- emitTail isDev isVoidLoop tcoCtx devSmemFns venv fenv sortFns bod retTy n
+    bod' <- emitTail isDev isVoidLoop recMode (0 : path) devSmemFns venv fenv sortFns bod retTy n
     pure $ (ind n ++ "GibArena* " ++ cidStr vr ++ " = gib_alloc_arena();") : bod'
 
   LetAllocT lhs vals bod -> do
@@ -740,11 +1068,11 @@ emitTail isDev isVoidLoop tcoCtx devSmemFns venv fenv sortFns tl retTy n = case 
         initLines =
           [ ind n ++ "((" ++ sTy ++ "*)" ++ cidStr lhs ++ ")->field" ++ show ix ++ " = " ++ emitTriv venv trv ++ ";"
           | (ix, (_t, trv)) <- zip [0 :: Int ..] vals ]
-    bod' <- emitTail isDev isVoidLoop tcoCtx devSmemFns venv' fenv sortFns bod retTy n
+    bod' <- emitTail isDev isVoidLoop recMode (0 : path) devSmemFns venv' fenv sortFns bod retTy n
     pure (allocLine : initLines ++ bod')
 
   LetAvailT _ bod ->
-    emitTail isDev isVoidLoop tcoCtx devSmemFns venv fenv sortFns bod retTy n
+    emitTail isDev isVoidLoop recMode (0 : path) devSmemFns venv fenv sortFns bod retTy n
 
   LetUnpackT bs scrt bod -> do
     let sTy = emitTy (ProdTy (map snd bs))
@@ -752,7 +1080,7 @@ emitTail isDev isVoidLoop tcoCtx devSmemFns venv fenv sortFns tl retTy n = case 
           [ ind n ++ emitTy t ++ " " ++ cidStr v ++ " = ((" ++ sTy ++ "*)" ++ cidStr scrt ++ ")->field" ++ show i ++ ";"
           | (i, (v, t)) <- zip [0 :: Int ..] bs ]
         venv' = M.fromList bs `M.union` venv
-    bod' <- emitTail isDev isVoidLoop tcoCtx devSmemFns venv' fenv sortFns bod retTy n
+    bod' <- emitTail isDev isVoidLoop recMode (0 : path) devSmemFns venv' fenv sortFns bod retTy n
     pure (binds ++ bod')
 
   LetIfT bnds (e0, e1, e2) bod -> do
@@ -760,9 +1088,9 @@ emitTail isDev isVoidLoop tcoCtx devSmemFns venv fenv sortFns tl retTy n = case 
         e1'   = rewriteReturns e1 bnds
         e2'   = rewriteReturns e2 bnds
         venv' = M.fromList bnds `M.union` venv
-    e1Lines <- emitTail isDev isVoidLoop Nothing devSmemFns venv' fenv sortFns e1' retTy (n + 4)
-    e2Lines <- emitTail isDev isVoidLoop Nothing devSmemFns venv' fenv sortFns e2' retTy (n + 4)
-    bod'    <- emitTail isDev isVoidLoop tcoCtx devSmemFns venv' fenv sortFns bod retTy n
+    e1Lines <- emitTail isDev isVoidLoop NoRec [] devSmemFns venv' fenv sortFns e1' retTy (n + 4)
+    e2Lines <- emitTail isDev isVoidLoop NoRec [] devSmemFns venv' fenv sortFns e2' retTy (n + 4)
+    bod'    <- emitTail isDev isVoidLoop recMode (0 : path) devSmemFns venv' fenv sortFns bod retTy n
     pure $ decls ++
            [ind n ++ "if (" ++ emitTriv venv e0 ++ ") {"] ++ e1Lines ++
            [ind n ++ "} else {"] ++ e2Lines ++ [ind n ++ "}"] ++ bod'
@@ -771,8 +1099,8 @@ emitTail isDev isVoidLoop tcoCtx devSmemFns venv fenv sortFns tl retTy n = case 
     let decls = [ ind n ++ emitTy t ++ " " ++ cidStr v ++ ";" | (v, t) <- bnds ]
         rhs'  = rewriteReturns rhs bnds
         venv' = M.fromList bnds `M.union` venv
-    rhsLines <- emitTail isDev isVoidLoop Nothing devSmemFns venv' fenv sortFns rhs' retTy (n + 4)
-    bod'     <- emitTail isDev isVoidLoop tcoCtx devSmemFns venv' fenv sortFns bod retTy n
+    rhsLines <- emitTail isDev isVoidLoop NoRec [] devSmemFns venv' fenv sortFns rhs' retTy (n + 4)
+    bod'     <- emitTail isDev isVoidLoop recMode (0 : path) devSmemFns venv' fenv sortFns bod retTy n
     itertime  <- gensym "itertime"
     batchtime <- gensym "batchtime"
     selftimed <- gensym "selftimed"
@@ -818,25 +1146,36 @@ emitTail isDev isVoidLoop tcoCtx devSmemFns venv fenv sortFns tl retTy n = case 
     pure (decls ++ timingLines ++ bod')
 
   Switch lbl tr alts mbDef -> do
-    let (casesList, defTail) = case mbDef of
-          Just d  -> (normAlts alts, d)
-          Nothing -> let xs = normAlts alts in (L.init xs, snd (last xs))
-    caseLines <- concat <$> mapM (\(lblStr, t) -> do
-      ls <- emitTail isDev isVoidLoop tcoCtx devSmemFns venv fenv sortFns t retTy (n + 8)
+    let (casesList, defTail) = splitSwitchAlts alts mbDef
+    caseLines <- concat <$> mapM (\((lblStr, t), i) -> do
+      ls <- emitTail isDev isVoidLoop recMode ((10 + i) : path) devSmemFns venv fenv sortFns t retTy (n + 8)
       pure $ [ind (n+4) ++ "case " ++ lblStr ++ ": {"] ++ ls ++ [ind (n+8) ++ "break;", ind (n+4) ++ "}"]
-      ) casesList
-    defLines <- emitTail isDev isVoidLoop tcoCtx devSmemFns venv fenv sortFns defTail retTy (n + 8)
+      ) (zip casesList [0 :: Int ..])
+    defLines <- emitTail isDev isVoidLoop recMode (9 : path) devSmemFns venv fenv sortFns defTail retTy (n + 8)
     pure $ [ ind n ++ cidStr lbl ++ ": ;"
            , ind n ++ "switch (" ++ emitTriv venv tr ++ ") {"
            ] ++ caseLines ++
            [ ind (n+4) ++ "default: {" ] ++ defLines ++
            [ ind (n+8) ++ "break;", ind (n+4) ++ "}", ind n ++ "}" ]
 
-  LetCallT False bnds ratr rnds (RetValsT retTrivs)
-    | Just (tcoFn, tcoParams) <- tcoCtx
-    , ratr == tcoFn
-    , map (VarTriv . fst) bnds == retTrivs ->
-        pure (emitTcoJump venv tcoParams rnds n)
+  LetCallT False bnds ratr rnds bod
+    | TcoOnly tcoFn tcoParams invPs <- recMode
+    , isTailSelfCall tcoFn bnds ratr bod ->
+        pure (emitRecJump venv tcoParams invPs rnds "__gib_tco_loop" n)
+    | StackRec rp <- recMode
+    , isTailSelfCall (rpFn rp) bnds ratr bod ->
+        pure (emitRecJump venv (rpParams rp) (rpInvParams rp) rnds "__gib_rec_loop" n)
+    | StackRec rp <- recMode
+    , ratr == rpFn rp ->
+        let ci = rpSiteMap rp M.! path
+            multiCont = length (rpConts rp) > 1
+            guardLine = ind n ++ "if (_gib_sp >= GIB_CUDA_REC_STACK_DEPTH) { gib_cuda_trap(\"GPU recursion stack overflow\"); }"
+            tagLine   = [ ind n ++ "_gib_tags[_gib_sp] = " ++ show (ciId ci) ++ ";" | multiCont ]
+            saveLines = [ ind n ++ "_gib_stk[_gib_sp].c" ++ show (ciId ci) ++ ".f" ++ show j ++ " = " ++ cidStr v ++ ";"
+                        | ((v, _t), j) <- zip (ciLive ci) [0 :: Int ..] ]
+            pushLine  = ind n ++ "_gib_sp++;"
+            jumpLines = emitRecJump venv (rpParams rp) (rpInvParams rp) rnds "__gib_rec_loop" n
+        in pure ([guardLine] ++ tagLine ++ saveLines ++ [pushLine] ++ jumpLines)
 
   LetCallT _async bnds ratr rnds bod -> do
     let smemArg = if S.member ratr devSmemFns
@@ -868,13 +1207,13 @@ emitTail isDev isVoidLoop tcoCtx devSmemFns venv fenv sortFns tl retTy n = case 
               [ ind n ++ emitTy t ++ " " ++ cidStr v ++ " = " ++ cidStr tmp ++ ".field" ++ show i ++ ";"
               | ((v, t), i) <- zip bnds [0 :: Int ..] ]
         pure $ (ind n ++ sTy ++ " " ++ cidStr tmp ++ " = " ++ callExpr ++ ";") : unpacks
-    bod' <- emitTail isDev isVoidLoop tcoCtx devSmemFns venv' fenv sortFns bod retTy n
+    bod' <- emitTail isDev isVoidLoop recMode (0 : path) devSmemFns venv' fenv sortFns bod retTy n
     pure (pre ++ bod')
 
   LetPrimCallT bnds prm rnds bod -> do
     let venv' = M.fromList bnds `M.union` venv
     pre  <- emitPrim isDev venv fenv sortFns bnds prm rnds n
-    bod' <- emitTail isDev isVoidLoop tcoCtx devSmemFns venv' fenv sortFns bod retTy n
+    bod' <- emitTail isDev isVoidLoop recMode (0 : path) devSmemFns venv' fenv sortFns bod retTy n
     pure (pre ++ bod')
 
 normAlts :: Alts -> [(String, Tail)]

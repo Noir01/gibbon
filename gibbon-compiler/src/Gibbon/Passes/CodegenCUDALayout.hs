@@ -2424,6 +2424,7 @@ emitPrim isDev venv _fenv _sortFns bnds prm rnds n =
                   as = [ ind (n+8) ++ "_ra_elem.field" ++ show i ++ " = _ra_t" ++ show i ++ ";" | (_, i) <- zip tys [0 :: Int ..] ]
               in (ds, fm, sa, as)
             _ -> error ("CodegenCUDALayout: ReadArrayFile unsupported type: " ++ show ty)
+          isDynamic = case mfile of { Nothing -> True; Just _ -> False }
       in pure $
         [ ind n ++ "GibVector* " ++ cidStr outV ++ " = NULL;"
         , ind n ++ "{"
@@ -2431,20 +2432,47 @@ emitPrim isDev venv _fenv _sortFns bnds prm rnds n =
         , ind (n+4) ++ "if (_ra_fp == NULL) { fprintf(stderr, \"fopen failed\\n\"); exit(1); }"
         , ind (n+4) ++ "char *_ra_line = NULL; size_t _ra_cap = 0; ssize_t _ra_rd; GibInt _ra_i = 0;"
         , ind (n+4) ++ "GibInt _ra_len = (" ++ lenExpr ++ ");"
-        , ind (n+4) ++ "if (_ra_len <= 0) {"
-        , ind (n+8) ++ "while ((_ra_rd = getline(&_ra_line, &_ra_cap, _ra_fp)) != -1) { _ra_len++; }"
-        , ind (n+8) ++ "rewind(_ra_fp);"
-        , ind (n+4) ++ "}"
-        , ind (n+4) ++ cidStr outV ++ " = gib_vector_alloc(_ra_len, sizeof(" ++ emitTy ty ++ "));"
-        , ind (n+4) ++ "while ((_ra_rd = getline(&_ra_line, &_ra_cap, _ra_fp)) != -1 && _ra_i < _ra_len) {"
-        , ind (n+8) ++ emitTy ty ++ " _ra_elem;"
-        ] ++ decls ++
-        [ ind (n+8) ++ "sscanf(_ra_line, " ++ show fmtStr ++ ", " ++ scanArgs ++ ");"
-        ] ++ assignLines ++
-        [ ind (n+8) ++ "gib_cuda_vec_set<" ++ emitTy ty ++ ">(" ++ cidStr outV ++ ", _ra_i, _ra_elem);"
-        , ind (n+8) ++ "_ra_i++;"
-        , ind (n+4) ++ "}"
-        , ind (n+4) ++ "if (_ra_line) free(_ra_line);"
+        ] ++
+        (if isDynamic
+         then
+           [ ind (n+4) ++ "if (_ra_len <= 0) {"
+           , ind (n+8) ++ "size_t _ra_buf_cap = 64;"
+           , ind (n+8) ++ emitTy ty ++ " *_ra_buf = (" ++ emitTy ty ++ " *)malloc(_ra_buf_cap * sizeof(" ++ emitTy ty ++ "));"
+           , ind (n+8) ++ "while ((_ra_rd = getline(&_ra_line, &_ra_cap, _ra_fp)) != -1) {"
+           , ind (n+12) ++ "if ((size_t)_ra_i >= _ra_buf_cap) { _ra_buf_cap *= 2; _ra_buf = (" ++ emitTy ty ++ " *)realloc(_ra_buf, _ra_buf_cap * sizeof(" ++ emitTy ty ++ ")); }"
+           , ind (n+12) ++ emitTy ty ++ " _ra_elem;"
+           ] ++ map ("    " ++) decls ++
+           [ ind (n+12) ++ "sscanf(_ra_line, " ++ show fmtStr ++ ", " ++ scanArgs ++ ");"
+           ] ++ map ("    " ++) assignLines ++
+           [ ind (n+12) ++ "_ra_buf[_ra_i++] = _ra_elem;"
+           , ind (n+8) ++ "}"
+           , ind (n+8) ++ cidStr outV ++ " = gib_vector_alloc(_ra_i, sizeof(" ++ emitTy ty ++ "));"
+           , ind (n+8) ++ "if (_ra_i > 0) memcpy(" ++ cidStr outV ++ "->data, _ra_buf, (size_t)_ra_i * sizeof(" ++ emitTy ty ++ "));"
+           , ind (n+8) ++ "free(_ra_buf);"
+           , ind (n+4) ++ "} else {"
+           , ind (n+8) ++ cidStr outV ++ " = gib_vector_alloc(_ra_len, sizeof(" ++ emitTy ty ++ "));"
+           , ind (n+8) ++ "while ((_ra_rd = getline(&_ra_line, &_ra_cap, _ra_fp)) != -1 && _ra_i < _ra_len) {"
+           , ind (n+12) ++ emitTy ty ++ " _ra_elem;"
+           ] ++ map ("    " ++) decls ++
+           [ ind (n+12) ++ "sscanf(_ra_line, " ++ show fmtStr ++ ", " ++ scanArgs ++ ");"
+           ] ++ map ("    " ++) assignLines ++
+           [ ind (n+12) ++ "gib_cuda_vec_set<" ++ emitTy ty ++ ">(" ++ cidStr outV ++ ", _ra_i, _ra_elem);"
+           , ind (n+12) ++ "_ra_i++;"
+           , ind (n+8) ++ "}"
+           , ind (n+4) ++ "}"
+           ]
+         else
+           [ ind (n+4) ++ cidStr outV ++ " = gib_vector_alloc(_ra_len, sizeof(" ++ emitTy ty ++ "));"
+           , ind (n+4) ++ "while ((_ra_rd = getline(&_ra_line, &_ra_cap, _ra_fp)) != -1 && _ra_i < _ra_len) {"
+           , ind (n+8) ++ emitTy ty ++ " _ra_elem;"
+           ] ++ decls ++
+           [ ind (n+8) ++ "sscanf(_ra_line, " ++ show fmtStr ++ ", " ++ scanArgs ++ ");"
+           ] ++ assignLines ++
+           [ ind (n+8) ++ "gib_cuda_vec_set<" ++ emitTy ty ++ ">(" ++ cidStr outV ++ ", _ra_i, _ra_elem);"
+           , ind (n+8) ++ "_ra_i++;"
+           , ind (n+4) ++ "}"
+           ]) ++
+        [ ind (n+4) ++ "if (_ra_line) free(_ra_line);"
         , ind (n+4) ++ "fclose(_ra_fp);"
         , ind n ++ "}"
         ]

@@ -1375,8 +1375,8 @@ ptxHasSelfTailCall fn = go
 emitPtxKernelModule :: FEnv -> M.Map Var FunDecl -> S.Set Var -> Var -> [(Var, Ty)] -> VectorLoopSpec -> String
 emitPtxKernelModule fenv funMap _devFns nam args vls =
   let helpers = filter (\fd -> funName fd /= nam) (collectCalledFns funMap (vlsStepTail vls))
-      helperStrs = map (emitPtxHelperFn fenv) helpers
-      entryStr   = emitPtxEntryKernel fenv nam args vls
+      helperStrs = map (emitPtxHelperFn fenv funMap) helpers
+      entryStr   = emitPtxEntryKernel fenv funMap nam args vls
   in unlines $
        [ ".version 7.8"
        , ".target sm_80"
@@ -1449,8 +1449,8 @@ ptxRetTys :: Ty -> [Ty]
 ptxRetTys (ProdTy ts) = ts
 ptxRetTys t           = [t]
 
-emitPtxHelperFn :: FEnv -> FunDecl -> String
-emitPtxHelperFn fenv (FunDecl fn args retTy tal _) =
+emitPtxHelperFn :: FEnv -> M.Map Var FunDecl -> FunDecl -> String
+emitPtxHelperFn fenv funMap (FunDecl fn args retTy tal _) =
   let rTys = ptxRetTys retTy
       retDecl = case rTys of
         [] -> ""
@@ -1479,9 +1479,9 @@ emitPtxHelperFn fenv (FunDecl fn args retTy tal _) =
                  $ M.insert (toVar "_gib_slen")  (rSl, PtxU64, IntTy)
                  $ M.insert (toVar "_gib_sptr")  (rSp, PtxU64, IntTy)
                  $ M.fromList (zip (map fst args) pRegs)
-            tcoInfo = if useTco then Just (fn, zip (map fst args) pRegs) else Nothing
+            tcoInfo = if useTco then Just (fn, "$L_tco_loop", zip (map fst args) pRegs) else Nothing
         when useTco (emitPtx "$L_tco_loop:")
-        emitPtxTail fenv tcoInfo False env0 tal rTys
+        emitPtxTail fenv funMap "" tcoInfo PtxRetFunc env0 tal rTys
         ) initPtxSt
       regDecls =
         [ "    .reg .u64 %rd<" ++ show (ptxRdN st) ++ ">;"
@@ -1494,8 +1494,28 @@ emitPtxHelperFn fenv (FunDecl fn args retTy tal _) =
        ++ regDecls ++ reverse (ptxCode st) ++
        [ "}", "" ]
 
-emitPtxEntryKernel :: FEnv -> Var -> [(Var, Ty)] -> VectorLoopSpec -> String
-emitPtxEntryKernel fenv nam args vls =
+-- | Hoist loop-invariant GibVector descriptors (base = data + lower * elt_size,
+-- elt_size) into persistent PTX registers at kernel entry so inner loops emit
+-- zero descriptor loads per element.
+hoistPtxVecDescs :: [(Var, Ty)] -> PtxEnv -> PtxM PtxEnv
+hoistPtxVecDescs [] env = pure env
+hoistPtxVecDescs ((v, VectorTy _):rest) env = do
+  let (rVec, _, _) = env M.! v
+  rLo   <- freshReg PtxU64
+  rEs   <- freshReg PtxU64
+  rDp   <- freshReg PtxU64
+  rBase <- freshReg PtxU64
+  emitPtx ("    ld.global.nc.s64 " ++ rLo ++ ", [" ++ rVec ++ "+0];")
+  emitPtx ("    ld.global.nc.u64 " ++ rEs ++ ", [" ++ rVec ++ "+16];")
+  emitPtx ("    ld.global.nc.u64 " ++ rDp ++ ", [" ++ rVec ++ "+24];")
+  emitPtx ("    mad.lo.u64 " ++ rBase ++ ", " ++ rLo ++ ", " ++ rEs ++ ", " ++ rDp ++ ";")
+  let env' = M.insert (varAppend v "_vbase") (rBase, PtxU64, IntTy)
+           $ M.insert (varAppend v "_ves")   (rEs,   PtxU64, IntTy) env
+  hoistPtxVecDescs rest env'
+hoistPtxVecDescs (_:rest) env = hoistPtxVecDescs rest env
+
+emitPtxEntryKernel :: FEnv -> M.Map Var FunDecl -> Var -> [(Var, Ty)] -> VectorLoopSpec -> String
+emitPtxEntryKernel fenv funMap nam args vls =
   let kName = cidStr nam ++ "_ptx_kernel"
       mTree = pickTreeCursor args
       hasTree = case mTree of Just _ -> True; Nothing -> False
@@ -1509,8 +1529,8 @@ emitPtxEntryKernel fenv nam args vls =
           r <- freshReg rt
           emitPtx ("    ld.param" ++ ptxRegDeclTy rt ++ " " ++ r ++ ", [_p_" ++ show i ++ "];")
           pure (v, (r, rt, t))) (zip args [0 :: Int ..])
-        let env0 = M.fromList pRegs
-            (startReg, _, _) = env0 M.! vlsIdxParam vls
+        env0 <- hoistPtxVecDescs args (M.fromList pRegs)
+        let (startReg, _, _) = env0 M.! vlsIdxParam vls
             (endReg, _, _)   = env0 M.! vlsEndParam vls
         envS <- case mTree of
           Just tc -> do
@@ -1544,7 +1564,7 @@ emitPtxEntryKernel fenv nam args vls =
         emitPtx ("    setp.ge.s64 " ++ pOob ++ ", " ++ rdIdx ++ ", " ++ endReg ++ ";")
         emitPtx ("    @" ++ pOob ++ " bra $L_kernel_exit;")
         let env1 = M.insert (vlsIdxParam vls) (rdIdx, PtxU64, IntTy) envS
-        emitPtxTail fenv Nothing True env1 (vlsStepTail vls) []
+        emitPtxTail fenv funMap "" Nothing PtxRetExit env1 (vlsStepTail vls) []
         emitPtx "$L_kernel_exit:"
         emitPtx "    ret;"
         ) initPtxSt
@@ -1619,10 +1639,15 @@ emitPtxReadF32Bytes env curReg = do
   emitPtx ("    mov.b32 " ++ fOut ++ ", " ++ acc ++ ";")
   pure fOut
 
-type PtxTco = Maybe (Var, [(Var, (String, PtxRegTy, Ty))])
+type PtxTco = Maybe (Var, String, [(Var, (String, PtxRegTy, Ty))])
 
-emitPtxTcoJump :: PtxEnv -> [(Var, (String, PtxRegTy, Ty))] -> [Triv] -> PtxM ()
-emitPtxTcoJump env params rnds = do
+data PtxRetTarget
+  = PtxRetExit
+  | PtxRetFunc
+  | PtxRetInline [(String, PtxRegTy)] String
+
+emitPtxTcoJump :: PtxEnv -> String -> [(Var, (String, PtxRegTy, Ty))] -> [Triv] -> PtxM ()
+emitPtxTcoJump env tcoLbl params rnds = do
   vals <- mapM (loadPtxTriv env) rnds
   tmps <- mapM (\(r, rt, _) -> do
     t <- freshReg rt
@@ -1630,20 +1655,63 @@ emitPtxTcoJump env params rnds = do
     pure (t, rt)) vals
   forM_ (zip params tmps) $ \((_, (pReg, pRt, _)), (tReg, _)) ->
     emitPtx ("    mov" ++ ptxRegDeclTy pRt ++ " " ++ pReg ++ ", " ++ tReg ++ ";")
-  emitPtx "    bra $L_tco_loop;"
+  emitPtx ("    bra " ++ tcoLbl ++ ";")
 
-emitPtxTail :: FEnv -> PtxTco -> Bool -> PtxEnv -> Tail -> [Ty] -> PtxM ()
-emitPtxTail fenv tco isEntry env tl retTys = case tl of
+-- | Check if a helper function can be safely inlined directly into a PTX
+-- entry kernel (non-recursive or self-tail-recursive only, no calls to other
+-- functions). Eliminates PTX call.uni ABI overhead and lets ptxas unroll loops.
+canInlinePtxHelper :: FunDecl -> Bool
+canInlinePtxHelper (FunDecl fn _ _ tal _) =
+  noOtherCalls fn tal && (not (callsFn fn tal) || ptxHasSelfTailCall fn tal)
+  where
+    callsFn target = go
+      where
+        go t = case t of
+          TailCall r _           -> r == target
+          LetCallT _ _ r _ b     -> r == target || go b
+          LetPrimCallT _ _ _ b   -> go b
+          LetTrivT _ b           -> go b
+          LetIfT _ (_, a, c) b   -> go a || go c || go b
+          IfT _ a b              -> go a || go b
+          Switch _ _ alts mb     -> anyAlts alts || maybe False go mb
+          AssnValsT _ mb         -> maybe False go mb
+          LetAvailT _ b          -> go b
+          _                      -> False
+        anyAlts (TagAlts ls) = any (go . snd) ls
+        anyAlts (IntAlts ls) = any (go . snd) ls
+    noOtherCalls self = go
+      where
+        go t = case t of
+          TailCall r _           -> r == self
+          LetCallT _ _ r _ b     -> r == self && go b
+          LetPrimCallT _ _ _ b   -> go b
+          LetTrivT _ b           -> go b
+          LetIfT _ (_, a, c) b   -> go a && go c && go b
+          IfT _ a b              -> go a && go b
+          Switch _ _ alts mb     -> allAlts alts && maybe True go mb
+          AssnValsT _ mb         -> maybe True go mb
+          LetAvailT _ b          -> go b
+          _                      -> True
+        allAlts (TagAlts ls) = all (go . snd) ls
+        allAlts (IntAlts ls) = all (go . snd) ls
+
+emitPtxTail :: FEnv -> M.Map Var FunDecl -> String -> PtxTco -> PtxRetTarget -> PtxEnv -> Tail -> [Ty] -> PtxM ()
+emitPtxTail fenv funMap lblPfx tco retTgt env tl retTys = case tl of
   EndOfMain -> pure ()
 
   RetValsT ts ->
-    if isEntry
-    then emitPtx "    bra $L_kernel_exit;"
-    else do
-      vals <- mapM (loadPtxTriv env) ts
-      forM_ (zip vals [0 :: Int ..]) $ \((r, rt, _), i) ->
-        emitPtx ("    mov" ++ ptxRegDeclTy rt ++ " %ret_" ++ show i ++ ", " ++ r ++ ";")
-      emitPtx "    ret;"
+    case retTgt of
+      PtxRetExit -> emitPtx "    bra $L_kernel_exit;"
+      PtxRetFunc -> do
+        vals <- mapM (loadPtxTriv env) ts
+        forM_ (zip vals [0 :: Int ..]) $ \((r, rt, _), i) ->
+          emitPtx ("    mov" ++ ptxRegDeclTy rt ++ " %ret_" ++ show i ++ ", " ++ r ++ ";")
+        emitPtx "    ret;"
+      PtxRetInline dstRegs doneLbl -> do
+        vals <- mapM (loadPtxTriv env) ts
+        forM_ (zip dstRegs vals) $ \((dst, dstRt), (r, _, _)) ->
+          emitPtx ("    mov" ++ ptxRegDeclTy dstRt ++ " " ++ dst ++ ", " ++ r ++ ";")
+        emitPtx ("    bra " ++ doneLbl ++ ";")
 
   AssnValsT ls mb -> do
     env' <- foldM (\e (v, t, tr) -> do
@@ -1654,13 +1722,13 @@ emitPtxTail fenv tco isEntry env tl retTys = case tl of
           pure e
         Nothing -> pure (M.insert v (r, rt, t) e)) env ls
     case mb of
-      Just bod -> emitPtxTail fenv tco isEntry env' bod retTys
+      Just bod -> emitPtxTail fenv funMap lblPfx tco retTgt env' bod retTys
       Nothing  -> pure ()
 
   TailCall fn rnds ->
     case tco of
-      Just (tcoFn, tcoParams) | fn == tcoFn ->
-        emitPtxTcoJump env tcoParams rnds
+      Just (tcoFn, tcoLbl, tcoParams) | fn == tcoFn ->
+        emitPtxTcoJump env tcoLbl tcoParams rnds
       _ -> do
         vals <- mapM (loadPtxTriv env) rnds
         let (_, fnRetTy) = fenv M.! fn
@@ -1672,12 +1740,18 @@ emitPtxTail fenv tco isEntry env tl retTys = case tl of
             retPart = if null rRegs then "" else "(" ++ L.intercalate ", " rRegs ++ "), "
             argPart = "(" ++ L.intercalate ", " (map (\(r,_,_) -> r) vals ++ [rSb, rSl, rSp]) ++ ")"
         emitPtx ("    call.uni " ++ retPart ++ cidStr fn ++ ", " ++ argPart ++ ";")
-        forM_ (zip3 rRegs fnRetList [0 :: Int ..]) $ \(r, t, i) ->
-          emitPtx ("    mov" ++ ptxRegDeclTy (tyToPtxReg t) ++ " %ret_" ++ show i ++ ", " ++ r ++ ";")
-        emitPtx "    ret;"
+        case retTgt of
+          PtxRetInline dstRegs doneLbl -> do
+            forM_ (zip dstRegs rRegs) $ \((dst, dstRt), r) ->
+              emitPtx ("    mov" ++ ptxRegDeclTy dstRt ++ " " ++ dst ++ ", " ++ r ++ ";")
+            emitPtx ("    bra " ++ doneLbl ++ ";")
+          _ -> do
+            forM_ (zip3 rRegs fnRetList [0 :: Int ..]) $ \(r, t, i) ->
+              emitPtx ("    mov" ++ ptxRegDeclTy (tyToPtxReg t) ++ " %ret_" ++ show i ++ ", " ++ r ++ ";")
+            emitPtx "    ret;"
 
   Goto lbl ->
-    emitPtx ("    bra $L_g_" ++ cidStr lbl ++ ";")
+    emitPtx ("    bra $L_g_" ++ lblPfx ++ cidStr lbl ++ ";")
 
   ErrT _ ->
     emitPtx "    trap;"
@@ -1685,7 +1759,7 @@ emitPtxTail fenv tco isEntry env tl retTys = case tl of
   LetTrivT (vr, rty, rhs) bod -> do
     (r, rt, _) <- loadPtxTriv env rhs
     let env' = M.insert vr (r, rt, rty) env
-    emitPtxTail fenv tco isEntry env' bod retTys
+    emitPtxTail fenv funMap lblPfx tco retTgt env' bod retTys
 
   IfT tst con els -> do
     (rCond, rtCond, _) <- loadPtxTriv env tst
@@ -1695,10 +1769,10 @@ emitPtxTail fenv tco isEntry env tl retTys = case tl of
     let cmpTy = if rtCond == PtxU64 then ".u64" else ".u32"
     emitPtx ("    setp.eq" ++ cmpTy ++ " " ++ p ++ ", " ++ rCond ++ ", 0;")
     emitPtx ("    @" ++ p ++ " bra " ++ lElse ++ ";")
-    emitPtxTail fenv tco isEntry env con retTys
+    emitPtxTail fenv funMap lblPfx tco retTgt env con retTys
     emitPtx ("    bra " ++ lEnd ++ ";")
     emitPtx (lElse ++ ":")
-    emitPtxTail fenv tco isEntry env els retTys
+    emitPtxTail fenv funMap lblPfx tco retTgt env els retTys
     emitPtx (lEnd ++ ":")
 
   LetIfT bnds (e0, e1, e2) bod -> do
@@ -1717,15 +1791,15 @@ emitPtxTail fenv tco isEntry env tl retTys = case tl of
     let cmpTy = if rtCond == PtxU64 then ".u64" else ".u32"
     emitPtx ("    setp.eq" ++ cmpTy ++ " " ++ p ++ ", " ++ rCond ++ ", 0;")
     emitPtx ("    @" ++ p ++ " bra " ++ lElse ++ ";")
-    emitPtxTail fenv Nothing False env' e1' retTys
+    emitPtxTail fenv funMap lblPfx Nothing PtxRetFunc env' e1' retTys
     emitPtx ("    bra " ++ lEnd ++ ";")
     emitPtx (lElse ++ ":")
-    emitPtxTail fenv Nothing False env' e2' retTys
+    emitPtxTail fenv funMap lblPfx Nothing PtxRetFunc env' e2' retTys
     emitPtx (lEnd ++ ":")
-    emitPtxTail fenv tco isEntry env' bod retTys
+    emitPtxTail fenv funMap lblPfx tco retTgt env' bod retTys
 
   Switch lbl tr alts mbDef -> do
-    emitPtx ("$L_g_" ++ cidStr lbl ++ ":")
+    emitPtx ("$L_g_" ++ lblPfx ++ cidStr lbl ++ ":")
     (rScr, rtScr, _) <- loadPtxTriv env tr
     let cmpTy = if rtScr == PtxU64 then ".u64" else ".u32"
         normPtxAlts (TagAlts xs) = [ (ptxTagVal t, tl') | (t, tl') <- xs ]
@@ -1746,24 +1820,55 @@ emitPtxTail fenv tco isEntry env tl retTys = case tl of
       emitPtx ("    setp.eq" ++ cmpTy ++ " " ++ p ++ ", " ++ rScr ++ ", " ++ show val ++ ";")
       emitPtx ("    @" ++ p ++ " bra " ++ l ++ ";")
     -- default
-    emitPtxTail fenv tco isEntry env defT retTys
+    emitPtxTail fenv funMap lblPfx tco retTgt env defT retTys
     emitPtx ("    bra " ++ lSwEnd ++ ";")
     -- cases
     forM_ caseLbls $ \(_, l, tl') -> do
       emitPtx (l ++ ":")
-      emitPtxTail fenv tco isEntry env tl' retTys
+      emitPtxTail fenv funMap lblPfx tco retTgt env tl' retTys
       emitPtx ("    bra " ++ lSwEnd ++ ";")
     emitPtx (lSwEnd ++ ":")
 
   LetCallT False bnds ratr rnds (RetValsT retTrivs)
-    | Just (tcoFn, tcoParams) <- tco
+    | Just (tcoFn, tcoLbl, tcoParams) <- tco
     , ratr == tcoFn
     , length bnds == length retTrivs
     , and [ case t of
               CursorTy -> True
               _        -> VarTriv v == tr
           | ((v, t), tr) <- zip bnds retTrivs ] ->
-        emitPtxTcoJump env tcoParams rnds
+        emitPtxTcoJump env tcoLbl tcoParams rnds
+
+  LetCallT False bnds ratr rnds bod
+    | Just fd@(FunDecl fn fargs fRetTy ftal _) <- M.lookup ratr funMap
+    , canInlinePtxHelper fd -> do
+        vals <- mapM (loadPtxTriv env) rnds
+        rRegs <- mapM (\(v, t) -> do
+          let rt = tyToPtxReg t
+          r <- freshReg rt
+          pure (v, (r, rt, t))) bnds
+        pRegs <- mapM (\((pv, pt), (vr, vrt, _)) -> do
+          r <- freshReg vrt
+          emitPtx ("    mov" ++ ptxRegDeclTy vrt ++ " " ++ r ++ ", " ++ vr ++ ";")
+          pure (pv, (r, vrt, pt))) (zip fargs vals)
+        lLoop <- freshLbl "inl_tco"
+        lDone <- freshLbl "inl_done"
+        let inlPfx = drop 1 lDone ++ "_"
+            (rSb, _, _) = env M.! toVar "_gib_sbase"
+            (rSl, _, _) = env M.! toVar "_gib_slen"
+            (rSp, _, _) = env M.! toVar "_gib_sptr"
+            inlEnv = M.insert (toVar "_gib_sbase") (rSb, PtxU64, IntTy)
+                   $ M.insert (toVar "_gib_slen")  (rSl, PtxU64, IntTy)
+                   $ M.insert (toVar "_gib_sptr")  (rSp, PtxU64, IntTy)
+                   $ M.fromList pRegs
+            useTco = ptxHasSelfTailCall fn ftal
+            inlTco = if useTco then Just (fn, lLoop, pRegs) else Nothing
+            dstRegs = [ (r, rt) | (_, (r, rt, _)) <- rRegs ]
+        when useTco (emitPtx (lLoop ++ ":"))
+        emitPtxTail fenv funMap inlPfx inlTco (PtxRetInline dstRegs lDone) inlEnv ftal (ptxRetTys fRetTy)
+        emitPtx (lDone ++ ":")
+        let env' = M.fromList rRegs `M.union` env
+        emitPtxTail fenv funMap lblPfx tco retTgt env' bod retTys
 
   LetCallT _ bnds ratr rnds bod -> do
     vals <- mapM (loadPtxTriv env) rnds
@@ -1778,14 +1883,14 @@ emitPtxTail fenv tco isEntry env tl retTys = case tl of
         argPart = "(" ++ L.intercalate ", " (map (\(r,_,_) -> r) vals ++ [rSb, rSl, rSp]) ++ ")"
     emitPtx ("    call.uni " ++ retPart ++ cidStr ratr ++ ", " ++ argPart ++ ";")
     let env' = M.fromList rRegs `M.union` env
-    emitPtxTail fenv tco isEntry env' bod retTys
+    emitPtxTail fenv funMap lblPfx tco retTgt env' bod retTys
 
   LetPrimCallT bnds prm rnds bod -> do
     env' <- emitPtxPrim env bnds prm rnds
-    emitPtxTail fenv tco isEntry env' bod retTys
+    emitPtxTail fenv funMap lblPfx tco retTgt env' bod retTys
 
   LetAvailT _ bod ->
-    emitPtxTail fenv tco isEntry env bod retTys
+    emitPtxTail fenv funMap lblPfx tco retTgt env bod retTys
 
   other -> error ("CodegenPTX: unsupported Tail in PTX emitter: " ++ show other)
 
@@ -1908,18 +2013,27 @@ emitPtxPrim env bnds prm rnds = case prm of
 
   VNthP elty -> do
     let [(outV, outT)] = bnds; [vec, idx] = rnds
-    (rVec, _, _) <- loadPtxTriv env vec
     (rIdx, _, _) <- loadPtxTriv env idx
-    rLo <- freshReg PtxU64
-    rEs <- freshReg PtxU64
-    rDp <- freshReg PtxU64
-    rIi <- freshReg PtxU64
-    rEa <- freshReg PtxU64
-    emitPtx ("    ld.global.nc.s64 " ++ rLo ++ ", [" ++ rVec ++ "+0];")
-    emitPtx ("    ld.global.nc.u64 " ++ rEs ++ ", [" ++ rVec ++ "+16];")
-    emitPtx ("    ld.global.nc.u64 " ++ rDp ++ ", [" ++ rVec ++ "+24];")
-    emitPtx ("    add.s64 " ++ rIi ++ ", " ++ rLo ++ ", " ++ rIdx ++ ";")
-    emitPtx ("    mad.lo.u64 " ++ rEa ++ ", " ++ rIi ++ ", " ++ rEs ++ ", " ++ rDp ++ ";")
+    rEa <- case vec of
+      VarTriv vv
+        | Just (rBase, _, _) <- M.lookup (varAppend vv "_vbase") env
+        , Just (rEs, _, _)   <- M.lookup (varAppend vv "_ves")   env -> do
+            r <- freshReg PtxU64
+            emitPtx ("    mad.lo.u64 " ++ r ++ ", " ++ rIdx ++ ", " ++ rEs ++ ", " ++ rBase ++ ";")
+            pure r
+      _ -> do
+            (rVec, _, _) <- loadPtxTriv env vec
+            rLo <- freshReg PtxU64
+            rEs <- freshReg PtxU64
+            rDp <- freshReg PtxU64
+            rIi <- freshReg PtxU64
+            r   <- freshReg PtxU64
+            emitPtx ("    ld.global.nc.s64 " ++ rLo ++ ", [" ++ rVec ++ "+0];")
+            emitPtx ("    ld.global.nc.u64 " ++ rEs ++ ", [" ++ rVec ++ "+16];")
+            emitPtx ("    ld.global.nc.u64 " ++ rDp ++ ", [" ++ rVec ++ "+24];")
+            emitPtx ("    add.s64 " ++ rIi ++ ", " ++ rLo ++ ", " ++ rIdx ++ ";")
+            emitPtx ("    mad.lo.u64 " ++ r ++ ", " ++ rIi ++ ", " ++ rEs ++ ", " ++ rDp ++ ";")
+            pure r
     let rt = tyToPtxReg elty
     rOut <- freshReg rt
     let ldOp = case rt of
@@ -1945,16 +2059,25 @@ emitPtxPrim env bnds prm rnds = case prm of
     (rVec, _, _) <- loadPtxTriv env vec
     (rIdx, _, _) <- loadPtxTriv env idx
     (rVal, rtVal, _) <- loadPtxTriv env val
-    rLo <- freshReg PtxU64
-    rEs <- freshReg PtxU64
-    rDp <- freshReg PtxU64
-    rIi <- freshReg PtxU64
-    rEa <- freshReg PtxU64
-    emitPtx ("    ld.global.nc.s64 " ++ rLo ++ ", [" ++ rVec ++ "+0];")
-    emitPtx ("    ld.global.nc.u64 " ++ rEs ++ ", [" ++ rVec ++ "+16];")
-    emitPtx ("    ld.global.nc.u64 " ++ rDp ++ ", [" ++ rVec ++ "+24];")
-    emitPtx ("    add.s64 " ++ rIi ++ ", " ++ rLo ++ ", " ++ rIdx ++ ";")
-    emitPtx ("    mad.lo.u64 " ++ rEa ++ ", " ++ rIi ++ ", " ++ rEs ++ ", " ++ rDp ++ ";")
+    rEa <- case vec of
+      VarTriv vv
+        | Just (rBase, _, _) <- M.lookup (varAppend vv "_vbase") env
+        , Just (rEs, _, _)   <- M.lookup (varAppend vv "_ves")   env -> do
+            r <- freshReg PtxU64
+            emitPtx ("    mad.lo.u64 " ++ r ++ ", " ++ rIdx ++ ", " ++ rEs ++ ", " ++ rBase ++ ";")
+            pure r
+      _ -> do
+            rLo <- freshReg PtxU64
+            rEs <- freshReg PtxU64
+            rDp <- freshReg PtxU64
+            rIi <- freshReg PtxU64
+            r   <- freshReg PtxU64
+            emitPtx ("    ld.global.nc.s64 " ++ rLo ++ ", [" ++ rVec ++ "+0];")
+            emitPtx ("    ld.global.nc.u64 " ++ rEs ++ ", [" ++ rVec ++ "+16];")
+            emitPtx ("    ld.global.nc.u64 " ++ rDp ++ ", [" ++ rVec ++ "+24];")
+            emitPtx ("    add.s64 " ++ rIi ++ ", " ++ rLo ++ ", " ++ rIdx ++ ";")
+            emitPtx ("    mad.lo.u64 " ++ r ++ ", " ++ rIi ++ ", " ++ rEs ++ ", " ++ rDp ++ ";")
+            pure r
     let stOp = case tyToPtxReg elty of
                  PtxF32 -> "st.global.f32"
                  PtxU32 -> "st.global.u8"
@@ -2143,8 +2266,8 @@ emitPtxWarpReduceF32 fAcc = do
 emitPtxReduceModule :: FEnv -> M.Map Var FunDecl -> S.Set Var -> Var -> [(Var, Ty)] -> VectorReduceSpec -> String
 emitPtxReduceModule fenv funMap _devFns nam args vrs =
   let helpers    = filter (\fd -> funName fd /= nam) (collectCalledFns funMap (vrsStepTail vrs))
-      helperStrs = map (emitPtxHelperFn fenv) helpers
-      entryStr   = emitPtxReduceEntry fenv nam args vrs
+      helperStrs = map (emitPtxHelperFn fenv funMap) helpers
+      entryStr   = emitPtxReduceEntry fenv funMap nam args vrs
   in unlines $
        [ ".version 7.8"
        , ".target sm_80"
@@ -2152,8 +2275,8 @@ emitPtxReduceModule fenv funMap _devFns nam args vrs =
        , ""
        ] ++ helperStrs ++ [entryStr]
 
-emitPtxReduceEntry :: FEnv -> Var -> [(Var, Ty)] -> VectorReduceSpec -> String
-emitPtxReduceEntry fenv nam args vrs =
+emitPtxReduceEntry :: FEnv -> M.Map Var FunDecl -> Var -> [(Var, Ty)] -> VectorReduceSpec -> String
+emitPtxReduceEntry fenv funMap nam args vrs =
   let kName   = cidStr nam ++ "_ptx_reduce_kernel"
       mTree   = pickTreeCursor args
       hasTree = case mTree of Just _ -> True; Nothing -> False
@@ -2174,8 +2297,8 @@ emitPtxReduceEntry fenv nam args vrs =
           pure (v, (r, rt, t))) (zip kArgs [0 :: Int ..])
         rdOut <- freshReg PtxU64
         emitPtx ("    ld.param.u64 " ++ rdOut ++ ", [_p_out];")
-        let env0 = M.fromList pRegs
-            (startReg, _, _) = env0 M.! vrsIdxParam vrs
+        env0 <- hoistPtxVecDescs kArgs (M.fromList pRegs)
+        let (startReg, _, _) = env0 M.! vrsIdxParam vrs
             (endReg, _, _)   = env0 M.! vrsEndParam vrs
         envS <- case mTree of
           Just tc -> do
@@ -2217,12 +2340,39 @@ emitPtxReduceEntry fenv nam args vrs =
         if accT == FloatTy
           then emitPtx ("    mov.f32 " ++ rAcc ++ ", 0f00000000;")
           else emitPtx ("    mov.s64 " ++ rAcc ++ ", 0;")
+        -- 4x unrolled grid-stride loop (overlaps independent loads/SFU ops)
+        rdStr2 <- freshReg PtxU64
+        rdStr3 <- freshReg PtxU64
+        rdStr4 <- freshReg PtxU64
+        rdIdx1 <- freshReg PtxU64
+        rdIdx2 <- freshReg PtxU64
+        rdIdx3 <- freshReg PtxU64
+        pTail  <- freshPred
+        emitPtx ("    shl.b64 " ++ rdStr2 ++ ", " ++ rdStr ++ ", 1;")
+        emitPtx ("    add.s64 " ++ rdStr3 ++ ", " ++ rdStr2 ++ ", " ++ rdStr ++ ";")
+        emitPtx ("    shl.b64 " ++ rdStr4 ++ ", " ++ rdStr ++ ", 2;")
+        emitPtx "$L_gstride_unroll4:"
+        emitPtx ("    add.s64 " ++ rdIdx3 ++ ", " ++ rdIdx ++ ", " ++ rdStr3 ++ ";")
+        emitPtx ("    setp.ge.s64 " ++ pTail ++ ", " ++ rdIdx3 ++ ", " ++ endReg ++ ";")
+        emitPtx ("    @" ++ pTail ++ " bra $L_gstride_loop;")
+        emitPtx ("    add.s64 " ++ rdIdx1 ++ ", " ++ rdIdx ++ ", " ++ rdStr ++ ";")
+        emitPtx ("    add.s64 " ++ rdIdx2 ++ ", " ++ rdIdx ++ ", " ++ rdStr2 ++ ";")
+        forM_ [rdIdx, rdIdx1, rdIdx2, rdIdx3] $ \idxR -> do
+          rConU <- freshReg accRt
+          let envU = M.insert (toVar "_gib_contrib") (rConU, accRt, accT)
+                   $ M.insert (vrsIdxParam vrs) (idxR, PtxU64, IntTy) envS
+          emitPtxTail fenv funMap "" Nothing PtxRetFunc envU (vrsStepTail vrs) []
+          if accT == FloatTy
+            then emitPtx ("    add.f32 " ++ rAcc ++ ", " ++ rAcc ++ ", " ++ rConU ++ ";")
+            else emitPtx ("    add.s64 " ++ rAcc ++ ", " ++ rAcc ++ ", " ++ rConU ++ ";")
+        emitPtx ("    add.s64 " ++ rdIdx ++ ", " ++ rdIdx ++ ", " ++ rdStr4 ++ ";")
+        emitPtx "    bra $L_gstride_unroll4;"
         emitPtx "$L_gstride_loop:"
         emitPtx ("    setp.ge.s64 " ++ pDone ++ ", " ++ rdIdx ++ ", " ++ endReg ++ ";")
         emitPtx ("    @" ++ pDone ++ " bra $L_gstride_done;")
         let env1 = M.insert (toVar "_gib_contrib") (rCon, accRt, accT)
                  $ M.insert (vrsIdxParam vrs) (rdIdx, PtxU64, IntTy) envS
-        emitPtxTail fenv Nothing False env1 (vrsStepTail vrs) []
+        emitPtxTail fenv funMap "" Nothing PtxRetFunc env1 (vrsStepTail vrs) []
         if accT == FloatTy
           then emitPtx ("    add.f32 " ++ rAcc ++ ", " ++ rAcc ++ ", " ++ rCon ++ ";")
           else emitPtx ("    add.s64 " ++ rAcc ++ ", " ++ rAcc ++ ", " ++ rCon ++ ";")

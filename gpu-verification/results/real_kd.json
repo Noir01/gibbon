@@ -1,0 +1,136 @@
+[
+  {
+    "d": 3,
+    "engine": "sklearn_l40",
+    "rc": 0,
+    "cold_ms": 12.8353,
+    "med_ms": 11.9483,
+    "mism": 0
+  },
+  {
+    "d": 3,
+    "engine": "scipy_1t",
+    "rc": 0,
+    "cold_ms": 6.3563,
+    "med_ms": 6.5824,
+    "mism": 0
+  },
+  {
+    "d": 3,
+    "engine": "scipy_24t",
+    "rc": 0,
+    "cold_ms": 2.4672,
+    "med_ms": 1.8229,
+    "mism": 0
+  },
+  {
+    "d": 3,
+    "engine": "c_kd_1t",
+    "rc": 0,
+    "cold_ms": 4.882,
+    "med_ms": 4.771,
+    "mism": 0
+  },
+  {
+    "d": 3,
+    "engine": "c_kd_24t",
+    "rc": 0,
+    "cold_ms": 1.029,
+    "med_ms": 0.2475,
+    "mism": 0
+  },
+  {
+    "d": 3,
+    "engine": "gibbon_cpu",
+    "rc": 0,
+    "cold_ms": 5.848,
+    "med_ms": 5.089,
+    "mism": 0,
+    "n_preds": 10000
+  },
+  {
+    "d": 3,
+    "engine": "gibbon_pr6",
+    "rc": 0,
+    "cold_ms": 7.624,
+    "med_ms": 2.381,
+    "mism": 0,
+    "n_preds": 10000
+  },
+  {
+    "d": 3,
+    "engine": "gibbon_pr13",
+    "rc": 0,
+    "cold_ms": 6.114,
+    "med_ms": 0.903,
+    "mism": 0,
+    "n_preds": 10000
+  },
+  {
+    "d": 8,
+    "engine": "sklearn_l40",
+    "rc": 0,
+    "cold_ms": 182.7147,
+    "med_ms": 180.4883,
+    "mism": 0
+  },
+  {
+    "d": 8,
+    "engine": "scipy_1t",
+    "rc": 0,
+    "cold_ms": 97.2831,
+    "med_ms": 97.4013,
+    "mism": 0
+  },
+  {
+    "d": 8,
+    "engine": "scipy_24t",
+    "rc": 0,
+    "cold_ms": 11.2522,
+    "med_ms": 6.402,
+    "mism": 0
+  },
+  {
+    "d": 8,
+    "engine": "c_kd_1t",
+    "rc": 0,
+    "cold_ms": 161.189,
+    "med_ms": 161.28,
+    "mism": 0
+  },
+  {
+    "d": 8,
+    "engine": "c_kd_24t",
+    "rc": 0,
+    "cold_ms": 8.685,
+    "med_ms": 7.4965,
+    "mism": 0
+  },
+  {
+    "d": 8,
+    "engine": "gibbon_cpu",
+    "rc": 0,
+    "cold_ms": 276.847,
+    "med_ms": 267.6215,
+    "mism": 0,
+    "n_preds": 10000
+  },
+  {
+    "d": 8,
+    "engine": "gibbon_pr6",
+    "rc": 0,
+    "cold_ms": 102.782,
+    "med_ms": 96.2855,
+    "mism": 0,
+    "n_preds": 10000
+  },
+  {
+    "d": 8,
+    "engine": "gibbon_pr13",
+    "rc": 0,
+    "cold_ms": 29.383,
+    "med_ms": 22.642,
+    "mism": 0,
+    "n_preds": 10000
+  }
+]

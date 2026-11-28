@@ -1,0 +1,954 @@
+{
+  "pr18_synthetic": [
+    {
+      "label": "pr18/dt_fused_reduce",
+      "rc": 0,
+      "output": "5996000",
+      "cold_ms": 2.856,
+      "warm_med_ms": 0.245,
+      "best_ms": 0.228,
+      "all_ms": [
+        2.856,
+        0.296,
+        0.278,
+        0.532,
+        0.237,
+        0.237,
+        0.548,
+        0.253,
+        0.236,
+        0.556,
+        0.237,
+        0.228,
+        0.229,
+        0.254,
+        0.236
+      ],
+      "timing_source": "itertime"
+    },
+    {
+      "label": "pr18/dt_fused_reduce SMEM=0",
+      "rc": 0,
+      "output": "5996000",
+      "cold_ms": 2.803,
+      "warm_med_ms": 0.2775,
+      "best_ms": 0.237,
+      "all_ms": [
+        2.803,
+        0.305,
+        0.303,
+        0.532,
+        0.262,
+        0.286,
+        0.54,
+        0.269,
+        0.261,
+        0.549,
+        0.237,
+        0.253,
+        0.712,
+        0.253,
+        0.237
+      ],
+      "timing_source": "itertime"
+    },
+    {
+      "label": "pr18/vmap_math",
+      "rc": 0,
+      "output": "990000",
+      "cold_ms": 4.471,
+      "warm_med_ms": 0.0685,
+      "best_ms": 0.065,
+      "all_ms": [
+        4.471,
+        0.099,
+        0.079,
+        0.498,
+        0.069,
+        0.068,
+        0.556,
+        0.066,
+        0.067,
+        0.505,
+        0.066,
+        0.067,
+        0.066,
+        0.065,
+        0.545
+      ],
+      "timing_source": "itertime"
+    },
+    {
+      "label": "pr18/vmap_fused_reduce",
+      "rc": 0,
+      "output": "688000000",
+      "cold_ms": 2.538,
+      "warm_med_ms": 0.094,
+      "best_ms": 0.04,
+      "all_ms": [
+        2.538,
+        0.135,
+        0.114,
+        0.515,
+        0.106,
+        0.098,
+        0.516,
+        0.089,
+        0.089,
+        0.09,
+        0.09,
+        0.04,
+        0.089,
+        0.089,
+        0.549
+      ],
+      "timing_source": "itertime"
+    },
+    {
+      "label": "pr18/dt_batch",
+      "rc": 0,
+      "output": "7120000",
+      "cold_ms": 2.827,
+      "warm_med_ms": 0.355,
+      "best_ms": 0.301,
+      "all_ms": [
+        2.827,
+        0.429,
+        0.391,
+        0.332,
+        0.369,
+        0.369,
+        0.817,
+        0.353,
+        0.353,
+        0.51,
+        0.352,
+        0.357,
+        0.352,
+        0.349,
+        0.301
+      ],
+      "timing_source": "itertime"
+    },
+    {
+      "label": "pr18/dt_batch SMEM=0",
+      "rc": 0,
+      "output": "7120000",
+      "cold_ms": 2.708,
+      "warm_med_ms": 0.3285,
+      "best_ms": 0.292,
+      "all_ms": [
+        2.708,
+        0.387,
+        0.349,
+        0.292,
+        0.336,
+        0.335,
+        0.79,
+        0.318,
+        0.319,
+        0.506,
+        0.32,
+        0.322,
+        0.505,
+        0.321,
+        0.321
+      ],
+      "timing_source": "itertime"
+    }
+  ],
+  "pr19_synthetic": [
+    {
+      "label": "pr19/dt_batch (default)",
+      "rc": 0,
+      "output": "7120000",
+      "cold_ms": 0.9628,
+      "warm_med_ms": 0.3796,
+      "best_ms": null,
+      "batch_ms": 8.3877,
+      "selftimed_all_ms": [
+        0.3796
+      ],
+      "timing_source": "selftimed+iter1"
+    },
+    {
+      "label": "pr19/dt_batch (bfs)",
+      "rc": 0,
+      "output": "7120000",
+      "cold_ms": 0.981,
+      "warm_med_ms": 0.3846,
+      "best_ms": null,
+      "batch_ms": 8.4883,
+      "selftimed_all_ms": [
+        0.3846
+      ],
+      "timing_source": "selftimed+iter1"
+    },
+    {
+      "label": "pr19/dt_batch (veb)",
+      "rc": 0,
+      "output": "7120000",
+      "cold_ms": 0.9404,
+      "warm_med_ms": 0.3623,
+      "best_ms": null,
+      "batch_ms": 8.3211,
+      "selftimed_all_ms": [
+        0.3623
+      ],
+      "timing_source": "selftimed+iter1"
+    },
+    {
+      "label": "pr19/kd_batch (default)",
+      "rc": 0,
+      "output": "11149000",
+      "cold_ms": 0.5586,
+      "warm_med_ms": 0.4152,
+      "best_ms": null,
+      "batch_ms": 8.2217,
+      "selftimed_all_ms": [
+        0.4152
+      ],
+      "timing_source": "selftimed+iter1"
+    },
+    {
+      "label": "pr19/kd_batch (bfs)",
+      "rc": 0,
+      "output": "11149000",
+      "cold_ms": 0.5857,
+      "warm_med_ms": 0.4192,
+      "best_ms": null,
+      "batch_ms": 8.2424,
+      "selftimed_all_ms": [
+        0.4192
+      ],
+      "timing_source": "selftimed+iter1"
+    },
+    {
+      "label": "pr19/kd_batch (NO_SUBWARP=1)",
+      "rc": 0,
+      "output": "11149000",
+      "cold_ms": 0.6024,
+      "warm_med_ms": 0.4177,
+      "best_ms": null,
+      "batch_ms": 8.3908,
+      "selftimed_all_ms": [
+        0.4177
+      ],
+      "timing_source": "selftimed+iter1"
+    },
+    {
+      "label": "pr19/dt_deep (default)",
+      "rc": 0,
+      "output": "6480000",
+      "cold_ms": 14.1013,
+      "warm_med_ms": 0.4151,
+      "best_ms": null,
+      "batch_ms": 21.5793,
+      "selftimed_all_ms": [
+        0.4151
+      ],
+      "timing_source": "selftimed+iter1"
+    },
+    {
+      "label": "pr19/kd_deep (default)",
+      "rc": 0,
+      "output": "744000",
+      "cold_ms": 5.3064,
+      "warm_med_ms": 0.5197,
+      "best_ms": null,
+      "batch_ms": 14.2821,
+      "selftimed_all_ms": [
+        0.5197
+      ],
+      "timing_source": "selftimed+iter1"
+    },
+    {
+      "label": "pr19/vmap_math (default)",
+      "rc": 0,
+      "output": "990000",
+      "cold_ms": 0.1996,
+      "warm_med_ms": 0.2562,
+      "best_ms": null,
+      "batch_ms": 6.0978,
+      "selftimed_all_ms": [
+        0.2562
+      ],
+      "timing_source": "selftimed+iter1"
+    }
+  ],
+  "real_dt_pr18": [
+    {
+      "backend": "pr18_ptx",
+      "config": "default",
+      "model": "d4",
+      "rc": 0,
+      "n_preds": 100000,
+      "mismatches": 0,
+      "cold_ms": 26.59,
+      "warm_med_ms": 0.0645,
+      "best_ms": 0.061,
+      "all_ms": [
+        26.59,
+        0.13,
+        0.091,
+        0.065,
+        0.074,
+        0.064,
+        0.542,
+        0.062,
+        0.062,
+        0.505,
+        0.062,
+        0.063,
+        0.062,
+        0.061,
+        0.536
+      ],
+      "timing_source": "itertime"
+    },
+    {
+      "backend": "pr18_ptx",
+      "config": "default",
+      "model": "d8",
+      "rc": 0,
+      "n_preds": 100000,
+      "mismatches": 0,
+      "cold_ms": 5.424,
+      "warm_med_ms": 0.0915,
+      "best_ms": 0.062,
+      "all_ms": [
+        5.424,
+        0.184,
+        0.121,
+        0.062,
+        0.109,
+        0.093,
+        0.551,
+        0.089,
+        0.089,
+        0.506,
+        0.089,
+        0.088,
+        0.503,
+        0.089,
+        0.09
+      ],
+      "timing_source": "itertime"
+    },
+    {
+      "backend": "pr18_ptx",
+      "config": "default",
+      "model": "d12",
+      "rc": 0,
+      "n_preds": 100000,
+      "mismatches": 0,
+      "cold_ms": 5.509,
+      "warm_med_ms": 0.1085,
+      "best_ms": 0.091,
+      "all_ms": [
+        5.509,
+        0.229,
+        0.133,
+        0.091,
+        0.125,
+        0.109,
+        0.571,
+        0.106,
+        0.106,
+        0.503,
+        0.105,
+        0.108,
+        0.502,
+        0.106,
+        0.105
+      ],
+      "timing_source": "itertime"
+    },
+    {
+      "backend": "pr18_ptx",
+      "config": "default",
+      "model": "d16",
+      "rc": 0,
+      "n_preds": 100000,
+      "mismatches": 0,
+      "cold_ms": 5.509,
+      "warm_med_ms": 0.108,
+      "best_ms": 0.089,
+      "all_ms": [
+        5.509,
+        0.209,
+        0.152,
+        0.126,
+        0.11,
+        0.106,
+        0.588,
+        0.095,
+        0.093,
+        0.506,
+        0.091,
+        0.091,
+        0.509,
+        0.09,
+        0.089
+      ],
+      "timing_source": "itertime"
+    },
+    {
+      "backend": "pr18_ptx",
+      "config": "default",
+      "model": "unlim",
+      "rc": 0,
+      "n_preds": 100000,
+      "mismatches": 0,
+      "cold_ms": 5.459,
+      "warm_med_ms": 0.1775,
+      "best_ms": 0.164,
+      "all_ms": [
+        5.459,
+        0.316,
+        0.228,
+        0.166,
+        0.186,
+        0.179,
+        0.629,
+        0.17,
+        0.169,
+        0.511,
+        0.164,
+        0.176,
+        0.505,
+        0.171,
+        0.175
+      ],
+      "timing_source": "itertime"
+    }
+  ],
+  "real_dt_pr19": [
+    {
+      "backend": "pr19_cl",
+      "config": "default",
+      "model": "d4",
+      "rc": 0,
+      "n_preds": 100000,
+      "mismatches": 0,
+      "cold_ms": 2.9106,
+      "warm_med_ms": 0.2325,
+      "best_ms": null,
+      "batch_ms": 8.1274,
+      "selftimed_all_ms": [
+        0.0004,
+        0.2325
+      ],
+      "timing_source": "selftimed+iter1"
+    },
+    {
+      "backend": "pr19_cl",
+      "config": "bfs",
+      "model": "d4",
+      "rc": 0,
+      "n_preds": 100000,
+      "mismatches": 0,
+      "cold_ms": 3.129,
+      "warm_med_ms": 0.2409,
+      "best_ms": null,
+      "batch_ms": 8.1868,
+      "selftimed_all_ms": [
+        0.0004,
+        0.2409
+      ],
+      "timing_source": "selftimed+iter1"
+    },
+    {
+      "backend": "pr19_cl",
+      "config": "default",
+      "model": "d8",
+      "rc": 0,
+      "n_preds": 100000,
+      "mismatches": 0,
+      "cold_ms": 3.1925,
+      "warm_med_ms": 0.2089,
+      "best_ms": null,
+      "batch_ms": 8.0794,
+      "selftimed_all_ms": [
+        0.0022,
+        0.2089
+      ],
+      "timing_source": "selftimed+iter1"
+    },
+    {
+      "backend": "pr19_cl",
+      "config": "bfs",
+      "model": "d8",
+      "rc": 0,
+      "n_preds": 100000,
+      "mismatches": 0,
+      "cold_ms": 3.2711,
+      "warm_med_ms": 0.3506,
+      "best_ms": null,
+      "batch_ms": 8.8507,
+      "selftimed_all_ms": [
+        0.0023,
+        0.3506
+      ],
+      "timing_source": "selftimed+iter1"
+    },
+    {
+      "backend": "pr19_cl",
+      "config": "default",
+      "model": "d12",
+      "rc": 0,
+      "n_preds": 100000,
+      "mismatches": 0,
+      "cold_ms": 3.6922,
+      "warm_med_ms": 0.2795,
+      "best_ms": null,
+      "batch_ms": 8.2733,
+      "selftimed_all_ms": [
+        0.0822,
+        0.2795
+      ],
+      "timing_source": "selftimed+iter1"
+    },
+    {
+      "backend": "pr19_cl",
+      "config": "bfs",
+      "model": "d12",
+      "rc": 0,
+      "n_preds": 100000,
+      "mismatches": 0,
+      "cold_ms": 3.5615,
+      "warm_med_ms": 0.271,
+      "best_ms": null,
+      "batch_ms": 8.8717,
+      "selftimed_all_ms": [
+        0.0824,
+        0.271
+      ],
+      "timing_source": "selftimed+iter1"
+    },
+    {
+      "backend": "pr19_cl",
+      "config": "default",
+      "model": "d16",
+      "rc": 0,
+      "n_preds": 100000,
+      "mismatches": 0,
+      "cold_ms": 4.8375,
+      "warm_med_ms": 0.325,
+      "best_ms": null,
+      "batch_ms": 10.035,
+      "selftimed_all_ms": [
+        0.1272,
+        0.325
+      ],
+      "timing_source": "selftimed+iter1"
+    },
+    {
+      "backend": "pr19_cl",
+      "config": "bfs",
+      "model": "d16",
+      "rc": 0,
+      "n_preds": 100000,
+      "mismatches": 0,
+      "cold_ms": 4.4292,
+      "warm_med_ms": 0.3635,
+      "best_ms": null,
+      "batch_ms": 10.4978,
+      "selftimed_all_ms": [
+        0.1224,
+        0.3635
+      ],
+      "timing_source": "selftimed+iter1"
+    },
+    {
+      "backend": "pr19_cl",
+      "config": "default",
+      "model": "unlim",
+      "rc": 0,
+      "n_preds": 100000,
+      "mismatches": 0,
+      "cold_ms": 6.0815,
+      "warm_med_ms": 0.2807,
+      "best_ms": null,
+      "batch_ms": 11.4123,
+      "selftimed_all_ms": [
+        0.4517,
+        0.2807
+      ],
+      "timing_source": "selftimed+iter1"
+    },
+    {
+      "backend": "pr19_cl",
+      "config": "bfs",
+      "model": "unlim",
+      "rc": 0,
+      "n_preds": 100000,
+      "mismatches": 0,
+      "cold_ms": 5.8053,
+      "warm_med_ms": 0.3137,
+      "best_ms": null,
+      "batch_ms": 11.1967,
+      "selftimed_all_ms": [
+        0.467,
+        0.3137
+      ],
+      "timing_source": "selftimed+iter1"
+    }
+  ],
+  "real_kd_pr19": [
+    {
+      "d": 3,
+      "config": "default_subwarp_1gpu",
+      "rc": 0,
+      "build_ms": 336.8277,
+      "n_preds": 10000,
+      "idx_mismatches": 0,
+      "dist_mismatches": 0,
+      "cold_ms": 11.1227,
+      "warm_med_ms": 0.1189,
+      "best_ms": null,
+      "batch_ms": 12.821,
+      "selftimed_all_ms": [
+        336.8277,
+        0.1189
+      ],
+      "timing_source": "selftimed+iter1"
+    },
+    {
+      "d": 3,
+      "config": "no_subwarp_1gpu",
+      "rc": 0,
+      "build_ms": 336.357,
+      "n_preds": 10000,
+      "idx_mismatches": 0,
+      "dist_mismatches": 0,
+      "cold_ms": 11.4334,
+      "warm_med_ms": 0.5002,
+      "best_ms": null,
+      "batch_ms": 18.5955,
+      "selftimed_all_ms": [
+        336.357,
+        0.5002
+      ],
+      "timing_source": "selftimed+iter1"
+    },
+    {
+      "d": 3,
+      "config": "bfs_subwarp_1gpu",
+      "rc": 0,
+      "build_ms": 336.7006,
+      "n_preds": 10000,
+      "idx_mismatches": 0,
+      "dist_mismatches": 0,
+      "cold_ms": 11.1177,
+      "warm_med_ms": 0.1188,
+      "best_ms": null,
+      "batch_ms": 12.7547,
+      "selftimed_all_ms": [
+        336.7006,
+        0.1188
+      ],
+      "timing_source": "selftimed+iter1"
+    },
+    {
+      "d": 3,
+      "config": "default_subwarp_2gpu",
+      "rc": 0,
+      "build_ms": 337.5575,
+      "n_preds": 10000,
+      "idx_mismatches": 0,
+      "dist_mismatches": 0,
+      "cold_ms": 102.4719,
+      "warm_med_ms": 0.1179,
+      "best_ms": null,
+      "batch_ms": 117.6967,
+      "selftimed_all_ms": [
+        337.5575,
+        0.1179
+      ],
+      "timing_source": "selftimed+iter1"
+    },
+    {
+      "d": 8,
+      "config": "default_subwarp_1gpu",
+      "rc": 0,
+      "build_ms": 459.721,
+      "n_preds": 10000,
+      "idx_mismatches": 0,
+      "dist_mismatches": 0,
+      "cold_ms": 19.1657,
+      "warm_med_ms": 8.5001,
+      "best_ms": null,
+      "batch_ms": 138.6619,
+      "selftimed_all_ms": [
+        459.721,
+        8.5001
+      ],
+      "timing_source": "selftimed+iter1"
+    },
+    {
+      "d": 8,
+      "config": "no_subwarp_1gpu",
+      "rc": 0,
+      "build_ms": 458.5333,
+      "n_preds": 10000,
+      "idx_mismatches": 0,
+      "dist_mismatches": 0,
+      "cold_ms": 24.5776,
+      "warm_med_ms": 13.6454,
+      "best_ms": null,
+      "batch_ms": 216.2763,
+      "selftimed_all_ms": [
+        458.5333,
+        13.6454
+      ],
+      "timing_source": "selftimed+iter1"
+    },
+    {
+      "d": 8,
+      "config": "bfs_subwarp_1gpu",
+      "rc": 0,
+      "build_ms": 459.4487,
+      "n_preds": 10000,
+      "idx_mismatches": 0,
+      "dist_mismatches": 0,
+      "cold_ms": 19.0363,
+      "warm_med_ms": 7.9259,
+      "best_ms": null,
+      "batch_ms": 129.9687,
+      "selftimed_all_ms": [
+        459.4487,
+        7.9259
+      ],
+      "timing_source": "selftimed+iter1"
+    },
+    {
+      "d": 8,
+      "config": "default_subwarp_2gpu",
+      "rc": 0,
+      "build_ms": 458.6678,
+      "n_preds": 10000,
+      "idx_mismatches": 0,
+      "dist_mismatches": 0,
+      "cold_ms": 103.5593,
+      "warm_med_ms": 8.5004,
+      "best_ms": null,
+      "batch_ms": 235.6487,
+      "selftimed_all_ms": [
+        458.6678,
+        8.5004
+      ],
+      "timing_source": "selftimed+iter1"
+    }
+  ],
+  "real_kd_c_omp_recheck": [
+    {
+      "d": 3,
+      "config": "default_run1",
+      "rc": 0,
+      "sum": "502058006",
+      "cold_ms": 3.108,
+      "warm_med_ms": 0.234,
+      "best_ms": 0.23,
+      "all_ms": [
+        3.108,
+        0.25,
+        0.24,
+        0.241,
+        0.238,
+        0.234,
+        0.234,
+        0.234,
+        0.234,
+        0.233,
+        0.233,
+        0.235,
+        0.234,
+        0.23,
+        0.235
+      ]
+    },
+    {
+      "d": 3,
+      "config": "default_run2",
+      "rc": 0,
+      "sum": "502058006",
+      "cold_ms": 1.623,
+      "warm_med_ms": 0.2345,
+      "best_ms": 0.231,
+      "all_ms": [
+        1.623,
+        0.256,
+        0.243,
+        0.241,
+        0.235,
+        0.233,
+        0.235,
+        0.236,
+        0.232,
+        0.232,
+        0.232,
+        0.236,
+        0.234,
+        0.234,
+        0.231
+      ]
+    },
+    {
+      "d": 3,
+      "config": "default_run3",
+      "rc": 0,
+      "sum": "502058006",
+      "cold_ms": 1.022,
+      "warm_med_ms": 0.2345,
+      "best_ms": 0.232,
+      "all_ms": [
+        1.022,
+        0.35,
+        0.314,
+        0.238,
+        0.241,
+        0.234,
+        0.235,
+        0.234,
+        0.464,
+        0.233,
+        0.233,
+        0.256,
+        0.233,
+        0.232,
+        0.232
+      ]
+    },
+    {
+      "d": 3,
+      "config": "active_close",
+      "rc": 0,
+      "sum": "502058006",
+      "cold_ms": 1.047,
+      "warm_med_ms": 0.236,
+      "best_ms": 0.233,
+      "all_ms": [
+        1.047,
+        0.303,
+        0.245,
+        0.238,
+        0.236,
+        0.236,
+        0.237,
+        0.234,
+        0.235,
+        0.234,
+        0.237,
+        0.235,
+        0.234,
+        0.233,
+        0.236
+      ]
+    },
+    {
+      "d": 8,
+      "config": "default_run1",
+      "rc": 0,
+      "sum": "499716576",
+      "cold_ms": 8.468,
+      "warm_med_ms": 7.4935,
+      "best_ms": 7.46,
+      "all_ms": [
+        8.468,
+        7.534,
+        7.478,
+        7.485,
+        7.461,
+        7.501,
+        7.493,
+        7.46,
+        7.494,
+        7.501,
+        7.497,
+        7.489,
+        7.483,
+        7.506,
+        7.511
+      ]
+    },
+    {
+      "d": 8,
+      "config": "default_run2",
+      "rc": 0,
+      "sum": "499716576",
+      "cold_ms": 8.609,
+      "warm_med_ms": 7.4895,
+      "best_ms": 7.456,
+      "all_ms": [
+        8.609,
+        7.511,
+        7.492,
+        7.487,
+        7.555,
+        7.493,
+        7.456,
+        7.474,
+        7.473,
+        7.48,
+        7.466,
+        7.494,
+        7.476,
+        7.512,
+        7.56
+      ]
+    },
+    {
+      "d": 8,
+      "config": "default_run3",
+      "rc": 0,
+      "sum": "499716576",
+      "cold_ms": 8.314,
+      "warm_med_ms": 7.484,
+      "best_ms": 7.463,
+      "all_ms": [
+        8.314,
+        7.488,
+        7.516,
+        7.514,
+        7.465,
+        7.464,
+        7.508,
+        7.488,
+        7.466,
+        7.49,
+        7.515,
+        7.471,
+        7.47,
+        7.463,
+        7.48
+      ]
+    },
+    {
+      "d": 8,
+      "config": "active_close",
+      "rc": 0,
+      "sum": "499716576",
+      "cold_ms": 8.488,
+      "warm_med_ms": 7.489,
+      "best_ms": 7.453,
+      "all_ms": [
+        8.488,
+        7.485,
+        7.479,
+        7.487,
+        7.468,
+        7.465,
+        7.455,
+        7.453,
+        7.492,
+        7.504,
+        7.501,
+        7.507,
+        7.514,
+        7.491,
+        7.539
+      ]
+    }
+  ]
+}

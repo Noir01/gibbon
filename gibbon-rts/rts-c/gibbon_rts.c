@@ -224,11 +224,11 @@ void gib_ptr_bumpalloc_restore_state(void) {}
 #ifndef _GIBBON_PARALLEL
 // void *gib_alloc(size_t n) { return GC_MALLOC(n); }
 // void gib_free(void *ptr) { GC_FREE(ptr); }
-void *gib_alloc(size_t n) { return malloc(n); }
-void gib_free(void *ptr) { free(ptr); }
+__attribute__((weak)) void *gib_alloc(size_t n) { return malloc(n); }
+__attribute__((weak)) void gib_free(void *ptr) { free(ptr); }
 #else // ifndef _GIBBON_PARALLEL
-void *gib_alloc(size_t n) { return malloc(n); }
-void gib_free(void *ptr) { free(ptr); }
+__attribute__((weak)) void *gib_alloc(size_t n) { return malloc(n); }
+__attribute__((weak)) void gib_free(void *ptr) { free(ptr); }
 #endif // ifndef _GIBBON_PARALLEL
 
 #endif // ifdef _GIBBON_BUMPALLOC_HEAP
@@ -238,8 +238,8 @@ void gib_free(void *ptr) { free(ptr); }
 void gib_ptr_bumpalloc_save_state(void) {}
 void gib_ptr_bumpalloc_restore_state(void) {}
 
-void *gib_alloc(size_t n) { return malloc(n); }
-void gib_free(void *ptr) { free(ptr); }
+__attribute__((weak)) void *gib_alloc(size_t n) { return malloc(n); }
+__attribute__((weak)) void gib_free(void *ptr) { free(ptr); }
 
 #endif // ifdef _GIBBON_POINTER
 

@@ -377,6 +377,30 @@ static inline __host__ __device__ GibInt gib_cuda_expll(GibInt base, GibInt exp)
  *   - Eytzinger: implicit-child heap indexing (left = 2i+1, right = 2i+2)
  * ============================================================================ */
 
+/* Compute maximum tree depth (root = depth 0) from raw children array */
+static inline int32_t gib_compute_max_depth(int32_t n, int arity, const int32_t *children) {
+    if (n <= 0) return 0;
+    int32_t *depth = (int32_t *)calloc((size_t)n, sizeof(int32_t));
+    int32_t *q = (int32_t *)malloc((size_t)n * sizeof(int32_t));
+    int32_t head = 0, tail = 0, max_d = 0;
+    q[tail++] = 0;
+    while (head < tail) {
+        int32_t u = q[head++];
+        int32_t du = depth[u];
+        if (du > max_d) max_d = du;
+        for (int k = 0; k < arity; k++) {
+            int32_t c = children[u * arity + k];
+            if (c >= 0 && c < n) {
+                depth[c] = du + 1;
+                q[tail++] = c;
+            }
+        }
+    }
+    free(depth);
+    free(q);
+    return max_d;
+}
+
 static inline void gib_build_order_bfs(
     int32_t n, int max_arity, const int32_t *children,
     int32_t *old_to_new, int32_t *new_to_old)

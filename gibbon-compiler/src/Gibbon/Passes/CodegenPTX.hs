@@ -1865,7 +1865,7 @@ emitPtxTail fenv funMap lblPfx tco retTgt env tl retTys = case tl of
             inlTco = if useTco then Just (fn, lLoop, pRegs) else Nothing
             dstRegs = [ (r, rt) | (_, (r, rt, _)) <- rRegs ]
         when useTco (emitPtx (lLoop ++ ":"))
-        emitPtxTail fenv funMap inlPfx inlTco (PtxRetInline dstRegs lDone) inlEnv ftal (ptxRetTys fRetTy)
+        emitPtxTail fenv (M.delete ratr funMap) inlPfx inlTco (PtxRetInline dstRegs lDone) inlEnv ftal (ptxRetTys fRetTy)
         emitPtx (lDone ++ ":")
         let env' = M.fromList rRegs `M.union` env
         emitPtxTail fenv funMap lblPfx tco retTgt env' bod retTys

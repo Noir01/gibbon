@@ -694,11 +694,12 @@ def main():
                 }
             )
 
-            # Save incrementally
-            with open(results_dir / "results.json", "w") as f:
+            # Save incrementally (keep --quick output separate from full results.json)
+            results_file = results_dir / ("results_quick.json" if args.quick else "results.json")
+            with open(results_file, "w") as f:
                 json.dump(results, f, indent=2)
 
-    print(f"\nSaved results to {results_dir / 'results.json'}", flush=True)
+    print(f"\nSaved results to {results_file}", flush=True)
 
 
 if __name__ == "__main__":

@@ -154,7 +154,7 @@ static inline int gib_cuda_get_block_size(void) {
         const char *env = getenv("GIBBON_GPU_BLOCK_SIZE");
         int v = (env != NULL) ? atoi(env) : 256;
         if (v < 32) v = 32;
-        if (v > 1024) v = 1024;
+        if (v > 256) v = 256;
         cached = v;
     }
     return cached;
@@ -202,9 +202,11 @@ __host__ __device__ __forceinline__ const char *gib_smem_resolve(
     const char *p, size_t sz, GibSmemCtx ctx
 ) {
 #ifdef __CUDA_ARCH__
-    uintptr_t off = (uintptr_t)(p - ctx.base);
-    if (off + sz <= ctx.len) {
-        return ctx.smem + off;
+    if (ctx.smem != NULL && p >= ctx.base) {
+        uintptr_t off = (uintptr_t)(p - ctx.base);
+        if (off <= ctx.len && sz <= ctx.len - off) {
+            return ctx.smem + off;
+        }
     }
 #else
     (void)sz;

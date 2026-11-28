@@ -247,7 +247,7 @@ static inline uint64_t gib_ptx_smem_window(const char *p) {
         const char *env = getenv("GIBBON_GPU_SMEM");
         smem_enabled = (env != NULL && atoi(env) == 0) ? 0 : 1;
     }
-    if (!smem_enabled || p == NULL) return 0ULL;
+    if (!smem_enabled || p == NULL || (((uintptr_t)p & 15ULL) != 0ULL)) return 0ULL;
     for (int i = 0; i < g_ptx_num_slabs; i++) {
         GibPtxSlab *s = &g_ptx_slabs[i];
         if (p >= s->base && p < s->base + s->used) {

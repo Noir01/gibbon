@@ -2,6 +2,7 @@
 import json
 import os
 import re
+import statistics
 import subprocess
 import time
 
@@ -34,9 +35,8 @@ def run_one(label, bin_path, iters=5, env_extra=None):
     result_val = lines[-1] if lines else ""
     cold_ms = itertimes[0] if itertimes else None
     warm_times = itertimes[1:] if len(itertimes) > 1 else itertimes
-    best_ms = min(itertimes) if itertimes else None
-    warm_sorted = sorted(warm_times)
-    warm_med_ms = warm_sorted[len(warm_sorted)//2] if warm_sorted else None
+    best_ms = min(warm_times) if warm_times else None
+    warm_med_ms = statistics.median(warm_times) if warm_times else None
     rec = {
         "label": label,
         "bin": bin_path,

@@ -92,6 +92,7 @@ library
                        Gibbon.Passes.Lower
                        Gibbon.Passes.RearrangeFree
                        Gibbon.Passes.Codegen
+                       Gibbon.Passes.CodegenCUDA
                        Gibbon.Passes.CalculateBounds
                        Gibbon.Passes.HoistBoundsCheck
                        Gibbon.Passes.ReorderLetExprs

@@ -755,7 +755,7 @@ emitFlatTreeFn fenv gpuTrees flatFns sortFns ftf = do
       caseBlocks <- concat <$> mapM (\alt -> do
         let scLines = concatMap emitFieldRead (faiScalarBinds alt)
             venv'   = M.fromList [ (v, scalarKindToTy sk) | (v, sk, _) <- faiScalarBinds alt ] `M.union` venv0
-        bodyLines <- emitFlatTailRecBody (ftfName ftf) (faiChildMap alt) emitChildExpr venv' fenv sortFns (faiBody alt) 16
+        bodyLines <- emitFlatTailRecBody (ftfName ftf) (ftfExtraArgs ftf) (faiChildMap alt) emitChildExpr venv' fenv sortFns (faiBody alt) 16
         pure $ [ "            case " ++ show (faiTag alt) ++ ": {" ] ++ scLines ++ bodyLines ++ [ "                break;", "            }" ]
         ) (ftfAlts ftf)
       pure $ unlines $
@@ -828,41 +828,51 @@ scalarKindToTy sk = case sk of
   GSSym   -> SymTy
   GSBool  -> BoolTy
 
-emitFlatTailRecBody :: Var -> M.Map Var Int -> (Int -> String) -> VEnv -> FEnv -> S.Set Var -> Tail -> Int -> PassM [String]
-emitFlatTailRecBody fn childMap emitChildExpr venv fenv sortFns tl n = case tl of
+emitFlatTailRecBody :: Var -> [(Var, Ty)] -> M.Map Var Int -> (Int -> String) -> VEnv -> FEnv -> S.Set Var -> Tail -> Int -> PassM [String]
+emitFlatTailRecBody fn extraArgs childMap emitChildExpr venv fenv sortFns tl n = case tl of
   RetValsT [_, valT] ->
     pure [ ind n ++ "return " ++ emitTriv venv valT ++ ";" ]
-  LetCallT False [(e', CursorTy), (v', _)] rator (_ : VarTriv c : _) (RetValsT [VarTriv re, VarTriv rv])
+  LetCallT False [(e', CursorTy), (v', _)] rator (_ : VarTriv c : callExtras) (RetValsT [VarTriv re, VarTriv rv])
     | rator == fn && re == e' && rv == v'
-    , Just cIdx <- M.lookup c childMap ->
-        pure [ ind n ++ "_gib_idx = " ++ emitChildExpr cIdx ++ ";"
-             , ind n ++ "continue;" ]
+    , Just cIdx <- M.lookup c childMap -> do
+        let changed = [ (i, pV, pTy, argT)
+                      | (i, ((pV, pTy), argT)) <- zip [0 :: Int ..] (zip extraArgs callExtras)
+                      , argT /= VarTriv pV ]
+            tmps    = [ ind n ++ emitTy pTy ++ " _tco_" ++ show i ++ " = " ++ emitTriv venv argT ++ ";"
+                      | (i, _, pTy, argT) <- changed ]
+            assigns = [ ind n ++ cidStr pV ++ " = _tco_" ++ show i ++ ";"
+                      | (i, pV, _, _) <- changed ]
+        pure $ [ ind n ++ "{" ]
+            ++ tmps ++ assigns
+            ++ [ ind n ++ "_gib_idx = " ++ emitChildExpr cIdx ++ ";"
+               , ind n ++ "}"
+               , ind n ++ "continue;" ]
   LetCallT _ bnds rator rnds bod -> do
     let argsStr = L.intercalate ", " (map (emitTriv venv) rnds)
         callExpr = cidStr rator ++ "(" ++ argsStr ++ ")"
         venv' = M.fromList bnds `M.union` venv
     pre <- emitSimpleCallBind bnds rator callExpr fenv n
-    bod' <- emitFlatTailRecBody fn childMap emitChildExpr venv' fenv sortFns bod n
+    bod' <- emitFlatTailRecBody fn extraArgs childMap emitChildExpr venv' fenv sortFns bod n
     pure (pre ++ bod')
   LetPrimCallT bnds prm rnds bod -> do
     let venv' = M.fromList bnds `M.union` venv
     pre  <- emitPrim True venv fenv sortFns bnds prm rnds n
-    bod' <- emitFlatTailRecBody fn childMap emitChildExpr venv' fenv sortFns bod n
+    bod' <- emitFlatTailRecBody fn extraArgs childMap emitChildExpr venv' fenv sortFns bod n
     pure (pre ++ bod')
   LetTrivT (v, ty, tr) bod -> do
     let venv' = M.insert v ty venv
-    bod' <- emitFlatTailRecBody fn childMap emitChildExpr venv' fenv sortFns bod n
+    bod' <- emitFlatTailRecBody fn extraArgs childMap emitChildExpr venv' fenv sortFns bod n
     pure ((ind n ++ emitTy ty ++ " " ++ cidStr v ++ " = " ++ emitTriv venv tr ++ ";") : bod')
   LetIfT bnds (tst, conT, elsT) bod -> do
     let decls = [ ind n ++ emitTy ty ++ " " ++ cidStr v ++ ";" | (v, ty) <- bnds ]
         venv' = M.fromList bnds `M.union` venv
     cLines <- emitTail True False Nothing venv fenv sortFns (rewriteReturns conT bnds) (ProdTy (map snd bnds)) (n + 4)
     eLines <- emitTail True False Nothing venv fenv sortFns (rewriteReturns elsT bnds) (ProdTy (map snd bnds)) (n + 4)
-    bLines <- emitFlatTailRecBody fn childMap emitChildExpr venv' fenv sortFns bod n
+    bLines <- emitFlatTailRecBody fn extraArgs childMap emitChildExpr venv' fenv sortFns bod n
     pure $ decls ++ [ind n ++ "if (" ++ emitTriv venv tst ++ ") {"] ++ cLines ++ [ind n ++ "} else {"] ++ eLines ++ [ind n ++ "}"] ++ bLines
   IfT tst conT elsT -> do
-    cLines <- emitFlatTailRecBody fn childMap emitChildExpr venv fenv sortFns conT (n + 4)
-    eLines <- emitFlatTailRecBody fn childMap emitChildExpr venv fenv sortFns elsT (n + 4)
+    cLines <- emitFlatTailRecBody fn extraArgs childMap emitChildExpr venv fenv sortFns conT (n + 4)
+    eLines <- emitFlatTailRecBody fn extraArgs childMap emitChildExpr venv fenv sortFns elsT (n + 4)
     pure $ [ind n ++ "if (" ++ emitTriv venv tst ++ ") {"] ++ cLines ++ [ind n ++ "} else {"] ++ eLines ++ [ind n ++ "}"]
   ErrT msg -> pure [ind n ++ "/* err: " ++ msg ++ " */ return 0;"]
   _ -> pure [ind n ++ "return 0;"]

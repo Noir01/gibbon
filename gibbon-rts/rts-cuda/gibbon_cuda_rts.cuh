@@ -215,9 +215,10 @@ static inline int gib_cuda_get_block_size(void) {
     static int cached = -1;
     if (cached < 0) {
         const char *env = getenv("GIBBON_GPU_BLOCK_SIZE");
-        int v = (env != NULL) ? atoi(env) : 256;
+        int v = (env != NULL && env[0]) ? atoi(env) : 256;
         if (v < 32) v = 32;
         if (v > 256) v = 256;
+        v = (v / 32) * 32;
         cached = v;
     }
     return cached;

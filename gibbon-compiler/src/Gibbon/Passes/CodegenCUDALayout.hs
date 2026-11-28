@@ -1185,13 +1185,13 @@ detectVectorLoop deviceFns flatFns fn
         go prims tl = case tl of
           LetPrimCallT [(v, ty)] p args bod -> do
             case p of
-              InplaceVUpdateP _ | [VarTriv uv, idxT, valT] <- args
-                , M.lookup uv paramMap /= Nothing ->
-                  if checkRecCall (M.insert v (p, args) prims) uv bod
-                  then Just (uv, LetPrimCallT [(v, ty)] p [VarTriv uv, idxT, valT] (RetValsT []))
-                  else do
-                    (vecV, bod') <- go (M.insert v (p, args) prims) bod
-                    Just (vecV, LetPrimCallT [(v, ty)] p args bod')
+              InplaceVUpdateP _ -> case args of
+                [VarTriv uv, VarTriv ix, valT]
+                  | ix == idxV
+                  , M.lookup uv paramMap /= Nothing
+                  , checkRecCall (M.insert v (p, args) prims) uv bod ->
+                      Just (uv, LetPrimCallT [(v, ty)] p [VarTriv uv, VarTriv ix, valT] (RetValsT []))
+                _ -> Nothing
               _ -> do
                 (vecV, bod') <- go (M.insert v (p, args) prims) bod
                 Just (vecV, LetPrimCallT [(v, ty)] p args bod')

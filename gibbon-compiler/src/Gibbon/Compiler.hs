@@ -92,6 +92,7 @@ import           Gibbon.Passes.Unariser       (unariser)
 import           Gibbon.Passes.Lower          (lower)
 import           Gibbon.Passes.RearrangeFree  (rearrangeFree)
 import           Gibbon.Passes.Codegen        (codegenProg)
+import           Gibbon.Passes.CodegenCUDA    (codegenCUDAProg)
 import           Gibbon.Passes.AddCastInstructions (addCasts)
 import           Gibbon.Passes.Fusion2        (fusion2)
 import           Gibbon.Passes.HoistBoundsCheck (hoistBoundsCheckProg)
@@ -171,7 +172,9 @@ configParser = Config <$> inputParser
 
   -- use C as the default backend
   backendParser :: Parser Backend
-  backendParser = flag C LLVM (long "llvm" <> help "use the llvm backend for compilation")
+  backendParser =
+        flag' CUDA (long "cuda" <> help "use the CUDA GPU backend for compilation")
+    <|> flag C LLVM (long "llvm" <> help "use the llvm backend for compilation")
 
 
 -- | Parse configuration as well as file arguments.
@@ -274,9 +277,7 @@ compile config@Config{mode,input,verbosity,backend,cfile} fp0 = do
         _ -> do
           str <- case backend of
                   C    -> codegenProg config' l4
-
-
-
+                  CUDA -> codegenCUDAProg config' l4
                   LLVM -> error $ "Cannot execute through the LLVM backend. To build Gibbon with LLVM: "
                           ++ "stack build --flag gibbon:llvm_enabled"
 
@@ -456,13 +457,22 @@ compileAndRunExe cfg@Config{backend,arrayInput,benchInput,mode,cfile,exefile} fp
                 else " -lm "
         compile_program = do
             compileRTS cfg
+            gibbon_dir <- getGibbonDir
             lib_dir <- getRTSBuildDir
             let rts_o_path = lib_dir </> "gibbon_rts.o"
+                cuda_inc = if backend == CUDA
+                           then " -I" ++ (gibbon_dir </> "gibbon-rts/rts-cuda")
+                                ++ " -I" ++ (gibbon_dir </> "deps/uthash")
+                           else ""
+                rpath_flag = if backend == CUDA
+                             then " -Xlinker -rpath=" ++ lib_dir ++ " "
+                             else " -Wl,-rpath=" ++ lib_dir ++ " "
                 compile_prog_cmd = compilationCmd backend cfg
                                    ++ " -o " ++ exe
-                                   ++" -I" ++ lib_dir
-                                   ++" -L" ++ lib_dir
-                                   ++ " -Wl,-rpath=" ++ lib_dir ++ " "
+                                   ++ " -I" ++ lib_dir
+                                   ++ cuda_inc
+                                   ++ " -L" ++ lib_dir
+                                   ++ rpath_flag
                                    ++ outfile ++ " " ++ rts_o_path
                                    ++ links ++ " -lgibbon_rts_ng"
 
@@ -573,6 +583,7 @@ getOutfile backend fp Nothing =
     case backend of
       C    -> ".c"
       LLVM -> ".ll"
+      CUDA -> ".cu"
 
 -- | Return the correct filename for the generated exe,
 -- based on the backend used, and override options specified
@@ -581,14 +592,27 @@ getExeFile :: Backend -> FilePath -> Maybe FilePath -> FilePath
 getExeFile _ _ (Just override) = override
 getExeFile backend fp Nothing =
   let fp' = case backend of
-               C -> fp
+               C    -> fp
                LLVM -> replaceFileName fp (takeBaseName fp ++ "_llvm")
+               CUDA -> replaceFileName fp (takeBaseName fp ++ "_cuda")
   in replaceExtension fp' ".exe"
 
 -- | Compilation command
 --
 compilationCmd :: Backend -> Config -> String
 compilationCmd LLVM config = cc config ++ " lib.o "
+compilationCmd CUDA config =
+  "nvcc -std=c++17 -O3 -arch=native --expt-relaxed-constexpr -diag-suppress 177"
+  ++ " -Xcompiler -Wno-unused-variable -Xcompiler -Wno-unused-label"
+  ++ (if rts_debug then " -G -D_GIBBON_DEBUG -D_GIBBON_VERBOSITY=3" else "")
+  ++ (if not genGC then " -D_GIBBON_GENGC=0" else " -D_GIBBON_GENGC=1")
+  ++ (if simpleWriteBarrier then " -D_GIBBON_SIMPLE_WRITE_BARRIER=1" else " -D_GIBBON_SIMPLE_WRITE_BARRIER=0")
+  ++ (if lazyPromote then " -D_GIBBON_EAGER_PROMOTION=0" else " -D_GIBBON_EAGER_PROMOTION=1")
+  where dflags = dynflags config
+        rts_debug = gopt Opt_RtsDebug dflags
+        genGC = gopt Opt_GenGc dflags
+        simpleWriteBarrier = gopt Opt_SimpleWriteBarrier dflags
+        lazyPromote = gopt Opt_NoEagerPromote dflags
 compilationCmd C config = (cc config) ++" -std=gnu11 "
                           ++(if bumpAlloc then " -D_GIBBON_BUMPALLOC_LISTS -D_GIBBON_BUMPALLOC_HEAP " else "")
                           ++(if pointer then " -D_GIBBON_POINTER " else "")

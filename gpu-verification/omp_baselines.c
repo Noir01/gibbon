@@ -20,9 +20,13 @@ static int cmp_double(const void *a, const void *b) {
 static void report(const char *name, int threads, double *times, int iters, int64_t out, int64_t expected) {
     double cold = times[0];
     double sorted[32];
-    memcpy(sorted, times, (size_t)iters * sizeof(double));
-    qsort(sorted, (size_t)iters, sizeof(double), cmp_double);
-    double med = sorted[iters / 2];
+    int warm_n = (iters > 1) ? (iters - 1) : iters;
+    const double *warm_src = (iters > 1) ? (times + 1) : times;
+    memcpy(sorted, warm_src, (size_t)warm_n * sizeof(double));
+    qsort(sorted, (size_t)warm_n, sizeof(double), cmp_double);
+    double med = (warm_n % 2 == 1)
+        ? sorted[warm_n / 2]
+        : 0.5 * (sorted[warm_n / 2 - 1] + sorted[warm_n / 2]);
     double best = sorted[0];
     printf("%-22s | thr=%2d | cold=%8.3f ms | med=%8.3f ms | best=%8.3f ms | out=%lld (%s)\n",
            name, threads, cold, med, best, (long long)out,

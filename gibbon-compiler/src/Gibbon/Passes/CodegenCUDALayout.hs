@@ -1843,6 +1843,7 @@ emitVectorLoopKernelAndHost fenv gpuTrees flatFns sortFns FunDecl{funName, funAr
               , "            int _sbs = 128;"
               , "            size_t _ssmem = (size_t)32 * (_sbs / _sw) * (sizeof(int32_t) + sizeof(GibFloat) + 4);"
               , "            int _ndev = gib_cuda_num_devices();"
+              , "            if (_ndev > 8) _ndev = 8;"
               , "            if (_ndev > 1 && _gib_n >= 2048) {"
               , "                static cudaStream_t _mg_streams[8] = {0};"
               , "                static GibInt *_mg_out_d[8] = {0};"

@@ -227,10 +227,12 @@ static inline int gib_cuda_num_devices(void) {
         int ndev = 1;
         cudaGetDeviceCount(&ndev);
         if (ndev < 1) ndev = 1;
+        if (ndev > 8) ndev = 8;
         const char *env = getenv("GIBBON_GPU_NUM_DEVICES");
         if (env != NULL && env[0]) {
             int req = atoi(env);
             if (req >= 1 && req <= ndev) cached = req;
+            else if (req > ndev) cached = ndev;
             else cached = 1;
         } else {
             cached = 1;

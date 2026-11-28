@@ -907,8 +907,12 @@ emitStackRecFun qual nam' params retTy rp devSmemFns venv fenv sortFns tal = do
         ) conts
       pure $ [ "    switch (_gib_tags[_gib_sp]) {" ] ++ cases ++ [ "    }" ]
 
+  hostBody <- emitTail True False NoRec [] devSmemFns venv fenv sortFns tal retTy 4
+
   pure $ unlines $
-    [ qual ++ emitTy retTy ++ " " ++ cidStr nam' ++ "(" ++ params ++ ") {" ]
+    [ qual ++ emitTy retTy ++ " " ++ cidStr nam' ++ "(" ++ params ++ ") {"
+    , "#ifdef __CUDA_ARCH__"
+    ]
     ++ stkDecl ++ tagDecl ++
     [ "    int _gib_sp = 0;"
     , "    " ++ emitTy retTy ++ " _gib_ret;"
@@ -919,6 +923,9 @@ emitStackRecFun qual nam' params retTy rp devSmemFns venv fenv sortFns tal = do
     , "    --_gib_sp;"
     ] ++ dispatchLines ++
     [ "    return _gib_ret;"
+    , "#else"
+    ] ++ hostBody ++
+    [ "#endif"
     , "}"
     ]
 

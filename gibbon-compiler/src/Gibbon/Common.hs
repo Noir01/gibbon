@@ -302,7 +302,7 @@ data Mode = ToParse  -- ^ Parse and then stop
   deriving (Show, Read, Eq, Ord)
 
 -- | Compilation backend used
-data Backend = C | LLVM
+data Backend = C | LLVM | CUDA
   deriving (Show,Read,Eq,Ord)
 
 defaultConfig :: Config

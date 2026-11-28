@@ -92,6 +92,7 @@ import           Gibbon.Passes.Unariser       (unariser)
 import           Gibbon.Passes.Lower          (lower)
 import           Gibbon.Passes.RearrangeFree  (rearrangeFree)
 import           Gibbon.Passes.Codegen        (codegenProg)
+import           Gibbon.Passes.CodegenPTX     (codegenPTXProg)
 import           Gibbon.Passes.AddCastInstructions (addCasts)
 import           Gibbon.Passes.Fusion2        (fusion2)
 import           Gibbon.Passes.HoistBoundsCheck (hoistBoundsCheckProg)
@@ -171,7 +172,9 @@ configParser = Config <$> inputParser
 
   -- use C as the default backend
   backendParser :: Parser Backend
-  backendParser = flag C LLVM (long "llvm" <> help "use the llvm backend for compilation")
+  backendParser =
+        flag' PTX (long "ptx" <> help "use the direct L4-to-PTX GPU backend (zero nvcc)")
+    <|> flag C LLVM (long "llvm" <> help "use the llvm backend for compilation")
 
 
 -- | Parse configuration as well as file arguments.
@@ -274,9 +277,7 @@ compile config@Config{mode,input,verbosity,backend,cfile} fp0 = do
         _ -> do
           str <- case backend of
                   C    -> codegenProg config' l4
-
-
-
+                  PTX  -> codegenPTXProg config' l4
                   LLVM -> error $ "Cannot execute through the LLVM backend. To build Gibbon with LLVM: "
                           ++ "stack build --flag gibbon:llvm_enabled"
 
@@ -456,15 +457,22 @@ compileAndRunExe cfg@Config{backend,arrayInput,benchInput,mode,cfile,exefile} fp
                 else " -lm "
         compile_program = do
             compileRTS cfg
+            gibbon_dir <- getGibbonDir
             lib_dir <- getRTSBuildDir
             let rts_o_path = lib_dir </> "gibbon_rts.o"
+                ptx_inc = if backend == PTX
+                          then " -I" ++ (gibbon_dir </> "gibbon-rts/rts-ptx")
+                               ++ " -I" ++ (gibbon_dir </> "deps/uthash")
+                          else ""
+                ptx_libs = if backend == PTX then " -ldl" else ""
                 compile_prog_cmd = compilationCmd backend cfg
                                    ++ " -o " ++ exe
-                                   ++" -I" ++ lib_dir
-                                   ++" -L" ++ lib_dir
+                                   ++ " -I" ++ lib_dir
+                                   ++ ptx_inc
+                                   ++ " -L" ++ lib_dir
                                    ++ " -Wl,-rpath=" ++ lib_dir ++ " "
                                    ++ outfile ++ " " ++ rts_o_path
-                                   ++ links ++ " -lgibbon_rts_ng"
+                                   ++ links ++ " -lgibbon_rts_ng" ++ ptx_libs
 
             execCmd
               Nothing
@@ -573,6 +581,7 @@ getOutfile backend fp Nothing =
     case backend of
       C    -> ".c"
       LLVM -> ".ll"
+      PTX  -> ".c"
 
 -- | Return the correct filename for the generated exe,
 -- based on the backend used, and override options specified
@@ -581,14 +590,16 @@ getExeFile :: Backend -> FilePath -> Maybe FilePath -> FilePath
 getExeFile _ _ (Just override) = override
 getExeFile backend fp Nothing =
   let fp' = case backend of
-               C -> fp
+               C    -> fp
                LLVM -> replaceFileName fp (takeBaseName fp ++ "_llvm")
+               PTX  -> replaceFileName fp (takeBaseName fp ++ "_ptx")
   in replaceExtension fp' ".exe"
 
 -- | Compilation command
 --
 compilationCmd :: Backend -> Config -> String
 compilationCmd LLVM config = cc config ++ " lib.o "
+compilationCmd PTX config = compilationCmd C config
 compilationCmd C config = (cc config) ++" -std=gnu11 "
                           ++(if bumpAlloc then " -D_GIBBON_BUMPALLOC_LISTS -D_GIBBON_BUMPALLOC_HEAP " else "")
                           ++(if pointer then " -D_GIBBON_POINTER " else "")

@@ -551,12 +551,15 @@ def main():
                     "max_rel_err_vs_lib": max_rel,
                 }
 
-            # Verify C engines
-            for cname, cbin, cmode, cth in (
+            c_engines = [
                 ("c_row_1t", c_bin_1t, "row", 1),
                 ("c_tree_1t", c_bin_1t, "tree", 1),
-                (f"c_row_{args.threads}t", c_bin_omp, "row", args.threads),
-            ):
+            ]
+            if args.threads > 1:
+                c_engines.append((f"c_row_{args.threads}t", c_bin_omp, "row", args.threads))
+
+            # Verify C engines
+            for cname, cbin, cmode, cth in c_engines:
                 out, _ = run_cmd(
                     [
                         str(cbin),
@@ -610,24 +613,21 @@ def main():
                 # Note: XGBoost caches predictions per DMatrix instance, so we use
                 # booster.inplace_predict(Xb) which runs uncached inference directly
                 # on the contiguous float32 NumPy array with no DMatrix copy overhead.
+                thread_counts = (1, args.threads) if args.threads > 1 else (1,)
                 if lib == "xgboost":
                     booster = model.get_booster()
-                    for th in (1, args.threads):
+                    for th in thread_counts:
                         booster.set_param({"nthread": th})
                         med, tot, _ = time_python(lambda: booster.inplace_predict(Xb), n_iters)
                         bt[f"xgb_{th}t"] = {"median_s": med, "ns_per_row": med * 1e9 / batch, "iters": n_iters}
                 else:
                     booster = model.booster_
-                    for th in (1, args.threads):
+                    for th in thread_counts:
                         med, tot, _ = time_python(lambda: booster.predict(Xb, num_threads=th), n_iters)
                         bt[f"lgb_{th}t"] = {"median_s": med, "ns_per_row": med * 1e9 / batch, "iters": n_iters}
 
                 # C AoS timings
-                for cname, cbin, cmode, cth in (
-                    ("c_row_1t", c_bin_1t, "row", 1),
-                    ("c_tree_1t", c_bin_1t, "tree", 1),
-                    (f"c_row_{args.threads}t", c_bin_omp, "row", args.threads),
-                ):
+                for cname, cbin, cmode, cth in c_engines:
                     out, _ = run_cmd(
                         [
                             str(cbin),

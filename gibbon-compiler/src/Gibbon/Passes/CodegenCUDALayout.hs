@@ -180,8 +180,8 @@ kindBytes :: GpuScalarKind -> Int
 kindBytes k = case k of
   GSInt   -> 8
   GSFloat -> 4
-  GSChar  -> 4
-  GSSym   -> 2
+  GSChar  -> 1
+  GSSym   -> 8
   GSBool  -> 1
 
 -- | Analyze InfoTable and build GPU tree descriptors for all recursive

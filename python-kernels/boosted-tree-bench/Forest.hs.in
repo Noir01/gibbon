@@ -1,0 +1,75 @@
+-- Boosted tree ensemble inference (row-outer) over a packed Forest and flat
+-- feature vector. Generated per model by bench.py: @NODES_FILE@, @NUM_NODES@,
+-- @ROOTS_FILE@, @NUM_TREES@, @NUM_FEATURES@, and @BASE_SCORE@ are substituted.
+--
+-- Node rows: (feature, value, left, right); feature < 0 marks a leaf whose
+-- prediction contribution is stored in value.
+
+data Tree = Leaf Float | Split Int Float Tree Tree
+data Forest = NilF | ConsF Tree Forest
+
+buildTree :: Vector (Int, Float, Int, Int) -> Int -> Tree
+buildTree nodes i =
+  let (f, v, l, r) = vnth nodes i
+  in if f < 0
+     then Leaf v
+     else Split f v (buildTree nodes l) (buildTree nodes r)
+
+buildForest :: Vector (Int, Float, Int, Int) -> Vector Int -> Int -> Int -> Forest
+buildForest nodes roots ti nt =
+  if ti >= nt
+  then NilF
+  else ConsF (buildTree nodes (vnth roots ti)) (buildForest nodes roots (ti + 1) nt)
+
+predictTree :: Tree -> Vector Float -> Int -> Float
+predictTree tree xs base = case tree of
+  Leaf v -> v
+  Split f t l r ->
+    if (vnth xs (base + f)) .<=. t
+    then predictTree l xs base
+    else predictTree r xs base
+
+predictForest :: Forest -> Vector Float -> Int -> Float -> Float
+predictForest forest xs base acc = case forest of
+  NilF -> acc
+  ConsF t rest ->
+    let v = predictTree t xs base
+    in predictForest rest xs base (acc .+. v)
+
+predictAll :: Forest -> Vector Float -> Int -> Float -> Int -> Int -> Vector Float -> Vector Float
+predictAll forest xs nf baseScore i n out =
+  if i >= n
+  then out
+  else let p = predictForest forest xs (i * nf) baseScore
+           out2 = inplacevupdate out i p
+       in predictAll forest xs nf baseScore (i + 1) n out2
+
+-- Gibbon's printfloat uses printf("%.2f"), so print exact float32 values as
+-- (trunc(x), trunc((x - trunc(x)) * 2^40)) for full-precision verification.
+printAll :: Vector Float -> Int -> Int -> ()
+printAll v i n =
+  if i >= n
+  then ()
+  else let x = vnth v i
+           hi = floatToInt x
+           rem = x .-. (intToFloat hi)
+           lo = floatToInt (rem .*. 1099511627776.0)
+           _ = printint hi
+           _ = printsym (quote " ")
+           _ = printint lo
+           _ = printsym (quote "\n")
+       in printAll v (i + 1) n
+
+gibbon_main =
+  let nodes :: Vector (Int, Float, Int, Int)
+      nodes = readArrayFile (Just ("@NODES_FILE@", @NUM_NODES@))
+      roots :: Vector Int
+      roots = readArrayFile (Just ("@ROOTS_FILE@", @NUM_TREES@))
+      xs :: Vector Float
+      xs = readArrayFile Nothing
+      n = sizeParam
+      forest = timeit (buildForest nodes roots 0 @NUM_TREES@)
+      out0 :: Vector Float
+      out0 = valloc n
+      out = iterate (predictAll forest xs @NUM_FEATURES@ @BASE_SCORE@ 0 n out0)
+  in printAll out 0 n

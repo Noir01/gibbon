@@ -1,0 +1,86 @@
+-- Boosted tree ensemble inference (tree-outer) over a packed Forest and flat
+-- feature vector. Streams all rows through one tree at a time so each tree
+-- stays hot in L1 cache and the Forest spine is traversed once per batch.
+--
+-- Node rows: (feature, value, left, right); feature < 0 marks a leaf whose
+-- prediction contribution is stored in value.
+
+data Tree = Leaf Float | Split Int Float Tree Tree
+data Forest = NilF | ConsF Tree Forest
+
+buildTree :: Vector (Int, Float, Int, Int) -> Int -> Tree
+buildTree nodes i =
+  let (f, v, l, r) = vnth nodes i
+  in if f < 0
+     then Leaf v
+     else Split f v (buildTree nodes l) (buildTree nodes r)
+
+buildForest :: Vector (Int, Float, Int, Int) -> Vector Int -> Int -> Int -> Forest
+buildForest nodes roots ti nt =
+  if ti >= nt
+  then NilF
+  else ConsF (buildTree nodes (vnth roots ti)) (buildForest nodes roots (ti + 1) nt)
+
+predictTree :: Tree -> Vector Float -> Int -> Float
+predictTree tree xs base = case tree of
+  Leaf v -> v
+  Split f t l r ->
+    if (vnth xs (base + f)) .<=. t
+    then predictTree l xs base
+    else predictTree r xs base
+
+initOut :: Float -> Int -> Int -> Vector Float -> Vector Float
+initOut baseScore i n out =
+  if i >= n
+  then out
+  else let out2 = inplacevupdate out i baseScore
+       in initOut baseScore (i + 1) n out2
+
+addTreeAll :: Tree -> Vector Float -> Int -> Int -> Int -> Vector Float -> Vector Float
+addTreeAll tree xs nf i n out =
+  if i >= n
+  then out
+  else let v = predictTree tree xs (i * nf)
+           cur = vnth out i
+           out2 = inplacevupdate out i (cur .+. v)
+       in addTreeAll tree xs nf (i + 1) n out2
+
+predictByTree :: Forest -> Vector Float -> Int -> Int -> Vector Float -> Vector Float
+predictByTree forest xs nf n out = case forest of
+  NilF -> out
+  ConsF t rest ->
+    let out2 = addTreeAll t xs nf 0 n out
+    in predictByTree rest xs nf n out2
+
+predictAll :: Forest -> Vector Float -> Int -> Float -> Int -> Vector Float -> Vector Float
+predictAll forest xs nf baseScore n out0 =
+  let out1 = initOut baseScore 0 n out0
+  in predictByTree forest xs nf n out1
+
+printAll :: Vector Float -> Int -> Int -> ()
+printAll v i n =
+  if i >= n
+  then ()
+  else let x = vnth v i
+           hi = floatToInt x
+           rem = x .-. (intToFloat hi)
+           lo = floatToInt (rem .*. 1099511627776.0)
+           _ = printint hi
+           _ = printsym (quote " ")
+           _ = printint lo
+           _ = printsym (quote "\n")
+       in printAll v (i + 1) n
+
+gibbon_main =
+  let nodes :: Vector (Int, Float, Int, Int)
+      nodes = readArrayFile (Just ("@NODES_FILE@", @NUM_NODES@))
+      roots :: Vector Int
+      roots = readArrayFile (Just ("@ROOTS_FILE@", @NUM_TREES@))
+      xs :: Vector Float
+      xs = readArrayFile Nothing
+      n = sizeParam
+      forest = timeit (buildForest nodes roots 0 @NUM_TREES@)
+      out0 :: Vector Float
+      out0 = valloc n
+      out = iterate (predictAll forest xs @NUM_FEATURES@ @BASE_SCORE@ n out0)
+  in printAll out 0 n

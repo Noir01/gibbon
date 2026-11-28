@@ -5,8 +5,8 @@ import re
 import subprocess
 import time
 
-WORK = "/local/scratch/a/sriva140/devin-verify-gpu-d3b754b9"
-LOCK = "/local/scratch/a/sriva140/.gibbon-bench.lock"
+WORK = os.environ.get("GIBBON_VERIFY_WORK", os.path.dirname(os.path.abspath(__file__)))
+LOCK = os.environ.get("GIBBON_BENCH_LOCK", "")
 BINS = os.path.join(WORK, "bins")
 
 def run_one(label, bin_path, iters=5, env_extra=None):
@@ -14,7 +14,13 @@ def run_one(label, bin_path, iters=5, env_extra=None):
     env["GIBBON_GPU_DEVICE"] = "0"
     if env_extra:
         env.update(env_extra)
-    cmd = ["flock", LOCK, bin_path, "--iterate", str(iters)]
+    if LOCK:
+        lock_dir = os.path.dirname(os.path.abspath(LOCK))
+        if lock_dir:
+            os.makedirs(lock_dir, exist_ok=True)
+        cmd = ["flock", LOCK, bin_path, "--iterate", str(iters)]
+    else:
+        cmd = [bin_path, "--iterate", str(iters)]
     t0 = time.perf_counter()
     p = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=180)
     wall_ms = (time.perf_counter() - t0) * 1000.0
@@ -126,6 +132,7 @@ for label, bpath, iters, env_extra in runs:
     results.append(run_one(label, bpath, iters, env_extra))
 
 out_path = os.path.join(WORK, "results", "prs_5_13.json")
+os.makedirs(os.path.dirname(out_path), exist_ok=True)
 with open(out_path, "w") as f:
     json.dump(results, f, indent=2)
 print(f"\nSaved {len(results)} results to {out_path}")

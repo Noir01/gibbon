@@ -202,7 +202,8 @@ detectVectorLoop devFns (FunDecl fnName args retTy body _) = do
           baseRetTrivs <- matchBaseRet baseBr
           vecV <- findVecParam elty baseRetTrivs
           stepBody <- extractLoopStep fnName args vecV elty idxV endV stepBr
-          if isDeviceSafeTail devFns stepBody
+          -- Verify stepBody is device-safe and has no loop-carried reads of vecV
+          if isDeviceSafeTail devFns stepBody && noVecReads vecV stepBody
              then Just (VectorLoopSpec vecV elty idxV endV baseRetTrivs stepBody)
              else Nothing
     _ -> Nothing
@@ -288,6 +289,48 @@ extractLoopStep fnName args vecV _elty idxV _endV tl0 = go M.empty Nothing tl0
         Just (AddP, [IntTriv 1, VarTriv a]) -> a == idxV
         _                                   -> False
     isIdxPlusOne _ _ = False
+
+-- | Ensure the output vector `vecV` is not read or aliased anywhere in the loop
+-- body outside the single `InplaceVUpdateP` on `vecV`, preventing parallel
+-- offload of loops with loop-carried dependencies (e.g., prefix sums).
+noVecReads :: Var -> Tail -> Bool
+noVecReads vecV = go
+  where
+    mentionsVec tr = case tr of
+      VarTriv v    -> v == vecV
+      ProdTriv ts  -> any mentionsVec ts
+      ProjTriv _ t -> mentionsVec t
+      _            -> False
+
+    go tl = case tl of
+      EndOfMain -> True
+      RetValsT ts -> not (any mentionsVec ts)
+      AssnValsT ls mb ->
+        not (any (\(_, _, tr) -> mentionsVec tr) ls) && maybe True go mb
+      LetCallT _ _ _ rnds b ->
+        not (any mentionsVec rnds) && go b
+      LetPrimCallT _ (InplaceVUpdateP _) [VarTriv uv, idxT, valT] b
+        | uv == vecV ->
+            not (mentionsVec idxT) && not (mentionsVec valT) && go b
+      LetPrimCallT _ _ rnds b ->
+        not (any mentionsVec rnds) && go b
+      LetTrivT (_, _, tr) b -> not (mentionsVec tr) && go b
+      LetIfT _ (tst, a, c) b ->
+        not (mentionsVec tst) && go a && go c && go b
+      LetUnpackT _ scrt b -> scrt /= vecV && go b
+      LetAllocT _ vals b -> not (any (mentionsVec . snd) vals) && go b
+      LetAvailT _ b -> go b
+      IfT tst a b -> not (mentionsVec tst) && go a && go b
+      ErrT _ -> True
+      LetTimedT _ _ t b -> go t && go b
+      Switch _ tr alts mb ->
+        not (mentionsVec tr) && allAlts alts && maybe True go mb
+      TailCall _ rnds -> not (any mentionsVec rnds)
+      Goto _ -> True
+      LetArenaT _ b -> go b
+
+    allAlts (TagAlts ls) = all (go . snd) ls
+    allAlts (IntAlts ls) = all (go . snd) ls
 
 --------------------------------------------------------------------------------
 -- * Sort-function collection (same as Codegen.hs)
@@ -488,13 +531,14 @@ emitFunDef fenv devFns sortFns vecLoops fd@(FunDecl nam args retTy tal _) = do
           hostStr = unlines $
             [ emitTy retTy ++ " " ++ cidStr nam ++ "(" ++ params ++ ") {"
             , "    GibInt _gib_n = " ++ endS ++ " - " ++ idxS ++ ";"
-            , "    if (_gib_n >= gib_cuda_get_threshold()) {"
+            , "    if (_gib_n > 0 && _gib_n >= gib_cuda_get_threshold()) {"
             , "        gib_cuda_prefetch_all();"
             , "        int _gib_bs = gib_cuda_get_block_size();"
             , "        int _gib_grid = (int)((_gib_n + _gib_bs - 1) / _gib_bs);"
             , "        " ++ cidStr nam ++ "_cuda_kernel<<<_gib_grid, _gib_bs>>>(" ++ callArgs ++ ");"
             , "        gib_cuda_check(cudaGetLastError(), \"" ++ cidStr nam ++ "_cuda_kernel\");"
             , "        gib_cuda_check(cudaDeviceSynchronize(), \"" ++ cidStr nam ++ "_cuda_kernel\");"
+            , "        " ++ idxS ++ " = " ++ endS ++ ";"
             , "        return " ++ retExpr ++ ";"
             , "    }"
             , "    for (; " ++ idxS ++ " < " ++ endS ++ "; " ++ idxS ++ "++) {"

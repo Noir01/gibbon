@@ -204,12 +204,82 @@ static inline int gib_cuda_block_size(void) {
     static int cached = -1;
     if (cached < 0) {
         const char *env = getenv("GIBBON_GPU_BLOCK_SIZE");
-        int bs = (env != NULL) ? atoi(env) : 256;
+        int bs = (env != NULL && env[0]) ? atoi(env) : 256;
         if (bs < 32) bs = 32;
         if (bs > 256) bs = 256;
+        bs = (bs / 32) * 32;
         cached = bs;
     }
     return cached;
+}
+
+static inline int gib_cuda_block_size_for(GibInt n) {
+    const char *env = getenv("GIBBON_GPU_BLOCK_SIZE");
+    if (env != NULL && env[0]) return gib_cuda_block_size();
+    if (n <= 32768) return 32;
+    if (n <= 262144) return 128;
+    return 256;
+}
+
+static inline int gib_cuda_num_devices(void) {
+    static int cached = -1;
+    if (cached < 0) {
+        int ndev = 1;
+        cudaGetDeviceCount(&ndev);
+        if (ndev < 1) ndev = 1;
+        const char *env = getenv("GIBBON_GPU_NUM_DEVICES");
+        if (env != NULL && env[0]) {
+            int req = atoi(env);
+            if (req >= 1 && req <= ndev) cached = req;
+            else cached = 1;
+        } else {
+            cached = 1;
+        }
+    }
+    return cached;
+}
+
+/* ============================================================================
+ * Pure-VRAM Read-Only GibVector Device Cache (per-GPU cudaMalloc staging)
+ * Eliminates UVM page-table overhead for hot read-only arrays (pts, qs, xs).
+ * ============================================================================ */
+
+#define GIB_VEC_CACHE_MAX 64
+typedef struct {
+    const void *h_ptr;
+    size_t      bytes;
+    int         dev_id;
+    void       *d_ptr;
+} GibVecDevCacheEntry;
+
+static GibVecDevCacheEntry gib_vec_dev_cache[GIB_VEC_CACHE_MAX];
+static int gib_vec_dev_cache_n = 0;
+
+static inline const void *gib_cuda_vec_dev_ptr(const GibVector *v, int dev_id) {
+    if (!v || !v->data || v->upper <= 0) return NULL;
+    size_t bytes = (size_t)v->upper * v->elt_size;
+    for (int i = 0; i < gib_vec_dev_cache_n; i++) {
+        if (gib_vec_dev_cache[i].h_ptr == v->data &&
+            gib_vec_dev_cache[i].bytes == bytes &&
+            gib_vec_dev_cache[i].dev_id == dev_id) {
+            return gib_vec_dev_cache[i].d_ptr;
+        }
+    }
+    int prev_dev = 0;
+    cudaGetDevice(&prev_dev);
+    if (prev_dev != dev_id) cudaSetDevice(dev_id);
+    void *d_ptr = NULL;
+    gib_cuda_check(cudaMalloc(&d_ptr, bytes), "cudaMalloc vec cache");
+    gib_cuda_check(cudaMemcpy(d_ptr, v->data, bytes, cudaMemcpyHostToDevice), "cudaMemcpy vec cache");
+    if (prev_dev != dev_id) cudaSetDevice(prev_dev);
+    if (gib_vec_dev_cache_n < GIB_VEC_CACHE_MAX) {
+        gib_vec_dev_cache[gib_vec_dev_cache_n].h_ptr  = v->data;
+        gib_vec_dev_cache[gib_vec_dev_cache_n].bytes  = bytes;
+        gib_vec_dev_cache[gib_vec_dev_cache_n].dev_id = dev_id;
+        gib_vec_dev_cache[gib_vec_dev_cache_n].d_ptr  = d_ptr;
+        gib_vec_dev_cache_n++;
+    }
+    return d_ptr;
 }
 
 /* ============================================================================
@@ -311,12 +381,18 @@ static inline GibCursor gib_host_resolve_indirs(GibCursor p) {
  * Device vector accessors (with __ldg read-only cache path on GPU)
  * ============================================================================ */
 
+#include <type_traits>
+
 template <typename T>
 static inline __host__ __device__ T gib_cuda_vec_nth(const GibVector *v, GibInt i) {
     const char *base = (const char *)v->data;
     const T *ptr = (const T *)(base + (v->lower + i) * v->elt_size);
 #ifdef __CUDA_ARCH__
-    return __ldg(ptr);
+    if constexpr (std::is_arithmetic<T>::value) {
+        return __ldg(ptr);
+    } else {
+        return *ptr;
+    }
 #else
     return *ptr;
 #endif

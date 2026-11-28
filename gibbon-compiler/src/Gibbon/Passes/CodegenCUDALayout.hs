@@ -50,7 +50,8 @@ codegenCUDALayoutProg cfg prg@(Prog info_tbl sym_tbl funs mtal) = do
       gpu_trees    = analyzeGpuTreeTypes info_tbl
       flat_fns     = M.fromList $ mapMaybe (\fn -> (funName fn,) <$> detectFlatTreeFn gpu_trees device_fns fn) funs
       vec_loops    = M.fromList $ mapMaybe (\fn -> (funName fn,) <$> detectVectorLoop device_fns flat_fns fn) funs
-      struct_tys   = L.nub $ uniqueDicts $ S.toList $ harvestStructTys prg
+      struct_tys   = L.nub $ uniqueDicts $ S.toList (harvestStructTys prg)
+                     ++ [ ftfValRetTys ftf | ftf <- M.elems flat_fns, length (ftfValRetTys ftf) > 1 ]
 
       (bodyStr, _) = runPassM cfg 0 $ do
         let structsStr  = unlines (map emitStructDef struct_tys)
@@ -371,18 +372,21 @@ emitGpuTreeType gtd =
         [ "struct GibGpuCacheEntry_" ++ tc ++ " {"
         , "    GibCursor root;"
         , "    GibGpuLayoutMode req_mode;"
+        , "    int dev_id;"
         , "    " ++ treeStruct ++ " tree;"
         , "};"
         , "static GibGpuCacheEntry_" ++ tc ++ " gib_gpu_cache_" ++ tc ++ "[64];"
         , "static int gib_gpu_cache_len_" ++ tc ++ " = 0;"
         , ""
-        , "static " ++ treeStruct ++ " " ++ convFn ++ "(GibCursor root, GibGpuLayoutMode req_mode) {"
+        , "static " ++ treeStruct ++ " " ++ convFn ++ "_dev(GibCursor root, GibGpuLayoutMode req_mode, int dev_id) {"
         , "    gib_cuda_init_once();"
         , "    for (int i = 0; i < gib_gpu_cache_len_" ++ tc ++ "; i++) {"
-        , "        if (gib_gpu_cache_" ++ tc ++ "[i].root == root && gib_gpu_cache_" ++ tc ++ "[i].req_mode == req_mode) {"
+        , "        if (gib_gpu_cache_" ++ tc ++ "[i].root == root && gib_gpu_cache_" ++ tc ++ "[i].req_mode == req_mode && gib_gpu_cache_" ++ tc ++ "[i].dev_id == dev_id) {"
         , "            return gib_gpu_cache_" ++ tc ++ "[i].tree;"
         , "        }"
         , "    }"
+        , "    int _prev_dev = 0; cudaGetDevice(&_prev_dev);"
+        , "    if (_prev_dev != dev_id) gib_cuda_check(cudaSetDevice(dev_id), \"cudaSetDevice conv\");"
         , "    double t0 = gib_gpu_now_ms();"
         , "    " ++ rawStruct ++ " raw = { NULL, NULL, 0, 0 };"
         , "    int32_t root_id = -1;"
@@ -467,9 +471,15 @@ emitGpuTreeType gtd =
         , "                gib_layout_mode_name(res.actual_mode), res.n_nodes, total_bytes, res.smem_nodes, t1 - t0, t2 - t1, t2 - t0);"
         , "    }"
         , "    if (gib_gpu_cache_len_" ++ tc ++ " < 64) {"
-        , "        gib_gpu_cache_" ++ tc ++ "[gib_gpu_cache_len_" ++ tc ++ "++] = { root, req_mode, res };"
+        , "        gib_gpu_cache_" ++ tc ++ "[gib_gpu_cache_len_" ++ tc ++ "++] = { root, req_mode, dev_id, res };"
         , "    }"
+        , "    if (_prev_dev != dev_id) gib_cuda_check(cudaSetDevice(_prev_dev), \"cudaSetDevice restore\");"
         , "    return res;"
+        , "}"
+        , ""
+        , "static " ++ treeStruct ++ " " ++ convFn ++ "(GibCursor root, GibGpuLayoutMode req_mode) {"
+        , "    gib_cuda_init_once();"
+        , "    return " ++ convFn ++ "_dev(root, req_mode, gib_cuda_device_id);"
         , "}"
         ]
   in unlines [ emitStructDecl flatStruct aosFields
@@ -487,8 +497,10 @@ emitGpuTreeType gtd =
 data FlatRecKind
   = FlatTailRec
   | FlatBranchBound
-      { fbbAccParam :: (Var, Ty)  -- ^ Accumulator parameter (e.g. best :: Float)
-      , fbbCmpPrim  :: Prim       -- ^ Pruning comparison operator (<, <=, >, >=)
+      { fbbAccParams   :: [(Var, Ty)]  -- ^ Accumulator parameters (e.g. [(bestD, Float), (bestI, Int)])
+      , fbbStateParams :: [(Var, Ty)]  -- ^ Varying per-node state parameters pushed on stack (e.g. [(axis, Int)])
+      , fbbPruneIdx    :: Int          -- ^ Index into fbbAccParams compared against the pruning bound
+      , fbbCmpPrim     :: Prim         -- ^ Pruning comparison operator (<, <=, >, >=)
       }
   | FlatGeneralRec
   deriving (Show, Eq)
@@ -506,10 +518,15 @@ data FlatTreeFn = FlatTreeFn
   , ftfEndParam   :: Var
   , ftfCurParam   :: Var
   , ftfExtraArgs  :: [(Var, Ty)]
-  , ftfValRetTy   :: Ty
+  , ftfValRetTys  :: [Ty]
   , ftfRecKind    :: FlatRecKind
   , ftfAlts       :: [FlatAltInfo]
   } deriving (Show, Eq)
+
+ftfRetTy :: FlatTreeFn -> Ty
+ftfRetTy ftf = case ftfValRetTys ftf of
+  [t] -> t
+  ts  -> ProdTy ts
 
 -- | Detect whether a device-safe L4 function is a packed tree traversal over
 -- a known GPU tree datatype, and classify its recursion structure.
@@ -518,8 +535,8 @@ detectFlatTreeFn gpuTrees devFns fn
   | not (S.member (funName fn) devFns) = Nothing
   | "_" `L.isPrefixOf` fromVar (funName fn) = Nothing
   | otherwise = case (funArgs fn, funRetTy fn) of
-      ((endP, CursorTy) : (curP, CursorTy) : extraArgs, ProdTy [CursorTy, valRetTy])
-        | valRetTy /= CursorTy -> do
+      ((endP, CursorTy) : (curP, CursorTy) : extraArgs, ProdTy (CursorTy : valRetTys))
+        | not (null valRetTys) && all (/= CursorTy) valRetTys -> do
         (tagV, cur1, alts) <- matchTopReadTagSwitch curP (funBody fn)
         let realAlts = [ (t, tl) | (t, tl) <- alts
                        , t /= GL.indirectionAlt && t /= GL.redirectionAlt ]
@@ -527,14 +544,14 @@ detectFlatTreeFn gpuTrees devFns fn
           (tc, gtd) <- findMatchingTyCon gpuTrees realAlts
           altInfos  <- mapM (parseFlatAlt gtd cur1) realAlts
           let _ = tagV
-              recKind = classifyFlatRec (funName fn) extraArgs valRetTy altInfos
+              recKind = classifyFlatRec (funName fn) extraArgs valRetTys altInfos
           Just FlatTreeFn
             { ftfName      = funName fn
             , ftfTyCon     = tc
             , ftfEndParam  = endP
             , ftfCurParam  = curP
             , ftfExtraArgs = extraArgs
-            , ftfValRetTy  = valRetTy
+            , ftfValRetTys = valRetTys
             , ftfRecKind   = recKind
             , ftfAlts      = altInfos
             }
@@ -592,15 +609,20 @@ parseFlatAlt gtd startCur (tag, tail0) = do
       LetPrimCallT [(_, CursorTy)] AddP [_, IntTriv _] bod -> stripDeadCursorJumps bod
       _ -> tl
 
-classifyFlatRec :: Var -> [(Var, Ty)] -> Ty -> [FlatAltInfo] -> FlatRecKind
-classifyFlatRec fn extraArgs valRetTy alts
-  | all (isTailRecAlt fn) alts = FlatTailRec
-  | not (null extraArgs)
-  , let accP@(_, accTy) = last extraArgs
-  , accTy == valRetTy
-  , Just cmpLists <- mapM (branchBoundAltCmps fn (init extraArgs) accP) alts
-  , cmpP : _ <- concat cmpLists
-  , all (== cmpP) (concat cmpLists) = FlatBranchBound accP cmpP
+classifyFlatRec :: Var -> [(Var, Ty)] -> [Ty] -> [FlatAltInfo] -> FlatRecKind
+classifyFlatRec fn extraArgs valRetTys alts
+  | length valRetTys == 1 && all (isTailRecAlt fn) alts = FlatTailRec
+  | length extraArgs >= length valRetTys
+  , let nAcc      = length valRetTys
+        nPrefix   = length extraArgs - nAcc
+        prefixArgs = take nPrefix extraArgs
+        accParams  = drop nPrefix extraArgs
+  , map snd accParams == valRetTys
+  , Just armLists <- mapM (branchBoundAltMatches fn prefixArgs accParams) alts
+  , ((pIdx, cmpP, stIdxs) : restArms) <- concat armLists
+  , all (\(i, c, s) -> i == pIdx && c == cmpP && s == stIdxs) restArms =
+      let stateParams = [ prefixArgs !! idx | idx <- stIdxs ]
+      in FlatBranchBound accParams stateParams pIdx cmpP
   | otherwise = FlatGeneralRec
 
 isTailRecAlt :: Var -> FlatAltInfo -> Bool
@@ -636,14 +658,16 @@ noSelfCall fn = go
       _ -> True
 
 -- | Check if a constructor alt matches the pruned two-child branch-and-bound
--- pattern (like KDTree nnSearch) and return the comparison prims used.
-branchBoundAltCmps :: Var -> [(Var, Ty)] -> (Var, Ty) -> FlatAltInfo -> Maybe [Prim]
-branchBoundAltCmps fn fixedArgs _accP alt
+-- pattern (1-value or multi-value accumulators, with optional varying per-node
+-- state args like `axis`) and return (pruneIdx, cmpPrim, varyingPrefixIndices).
+branchBoundAltMatches :: Var -> [(Var, Ty)] -> [(Var, Ty)] -> FlatAltInfo -> Maybe [(Int, Prim, [Int])]
+branchBoundAltMatches fn prefixArgs accParams alt
   | M.null (faiChildMap alt) = if noSelfCall fn (faiBody alt) then Just [] else Nothing
   | otherwise = checkBody (faiBody alt)
   where
-    childSet = M.keysSet (faiChildMap alt)
-    fixedTrivs = map (VarTriv . fst) fixedArgs
+    childSet    = M.keysSet (faiChildMap alt)
+    prefixTrivs = map (VarTriv . fst) prefixArgs
+    nAcc        = length accParams
 
     checkBody tl = case tl of
       LetCallT _ _ r _ b -> if r /= fn then checkBody b else Nothing
@@ -651,12 +675,14 @@ branchBoundAltCmps fn fixedArgs _accP alt
       LetTrivT _ b -> checkBody b
       LetIfT _ (_, a, b) c -> if noSelfCall fn a && noSelfCall fn b then checkBody c else Nothing
       IfT _ arm1 arm2 -> do
-        c1 <- bbArmCmp arm1
-        c2 <- bbArmCmp arm2
-        Just [c1, c2]
-      _ -> fmap (:[]) (bbArmCmp tl)
+        m1 <- bbArmInfo arm1
+        m2 <- bbArmInfo arm2
+        Just [m1, m2]
+      _ -> fmap (:[]) (bbArmInfo tl)
 
-    bbArmCmp tl = bbCmpPrim <$> matchBBArm fn childSet fixedTrivs tl
+    bbArmInfo tl = do
+      m <- matchBBArm fn childSet prefixTrivs nAcc tl
+      pure (bbPruneIdx m, bbCmpPrim m, bbStateIdxs m)
 
 bbCmpOp :: Prim -> String
 bbCmpOp p = case p of
@@ -667,33 +693,74 @@ bbCmpOp p = case p of
   _     -> "<"
 
 data BBArmMatch = BBArmMatch
-  { bbNearChild :: Var
-  , bbFarChild  :: Var
-  , bbInitAcc   :: Triv
-  , bbCmpPrim   :: Prim
-  , bbBoundTriv :: Triv
+  { bbNearChild   :: Var
+  , bbFarChild    :: Var
+  , bbInitAccs    :: [Triv]
+  , bbStateIdxs   :: [Int]
+  , bbStateVals   :: [Triv]
+  , bbPreBoundPrims :: [([(Var, Ty)], Prim, [Triv])]
+  , bbPruneIdx    :: Int
+  , bbCmpPrim     :: Prim
+  , bbBoundTriv   :: Triv
   }
 
-matchBBArm :: Var -> S.Set Var -> [Triv] -> Tail -> Maybe BBArmMatch
-matchBBArm fn childSet fixedTrivs tl = case tl of
-  LetCallT False [(e1, CursorTy), (acc2, _)] r1 (_ : VarTriv cNear : args1)
-    (LetPrimCallT [(cmpV, BoolTy)] cmpP [boundT, VarTriv cmpRhs]
-      (IfT (VarTriv ifV)
-        (LetCallT False [(e2, CursorTy), (acc3, _)] r2 (_ : VarTriv cFar : args2)
-          (RetValsT [VarTriv re2, VarTriv rv2]))
-        (RetValsT [VarTriv re1, VarTriv rv1])))
-    | r1 == fn && r2 == fn
-    , S.member cNear childSet && S.member cFar childSet
-    , length args1 == length fixedTrivs + 1
-    , init args1 == fixedTrivs
-    , length args2 == length fixedTrivs + 1
-    , init args2 == fixedTrivs
-    , last args2 == VarTriv acc2
-    , cmpRhs == acc2 && ifV == cmpV
-    , cmpP `elem` [LtP, LtEqP, GtP, GtEqP]
-    , re2 == e2 && rv2 == acc3 && re1 == e1 && rv1 == acc2 ->
-        Just (BBArmMatch cNear cFar (last args1) cmpP boundT)
+matchBBArm :: Var -> S.Set Var -> [Triv] -> Int -> Tail -> Maybe BBArmMatch
+matchBBArm fn childSet prefixTrivs nAcc tl = case tl of
+  LetCallT False ((e1, CursorTy) : acc2Bnds) r1 (_ : VarTriv cNear : args1) bodyAfterNear
+    | r1 == fn
+    , S.member cNear childSet
+    , length acc2Bnds == nAcc
+    , length args1 == length prefixTrivs + nAcc -> do
+        let acc2Vars = map fst acc2Bnds
+            (pre1, initAccs) = splitAt (length prefixTrivs) args1
+        (prePrims, cmpP, boundT, cmpRhs, cFar, args2) <- peelBoundAndFar bodyAfterNear e1 acc2Vars
+        if length args2 == length prefixTrivs + nAcc
+          then do
+            let (pre2, farAccs) = splitAt (length prefixTrivs) args2
+            if S.member cFar childSet
+               && pre1 == pre2
+               && farAccs == map VarTriv acc2Vars
+               && cmpP `elem` [LtP, LtEqP, GtP, GtEqP]
+              then do
+                pIdx <- L.elemIndex cmpRhs acc2Vars
+                let stPairs = [ (i, v) | (i, orig, v) <- zip3 [0..] prefixTrivs pre1, orig /= v ]
+                Just BBArmMatch
+                  { bbNearChild     = cNear
+                  , bbFarChild      = cFar
+                  , bbInitAccs      = initAccs
+                  , bbStateIdxs     = map fst stPairs
+                  , bbStateVals     = map snd stPairs
+                  , bbPreBoundPrims = prePrims
+                  , bbPruneIdx      = pIdx
+                  , bbCmpPrim       = cmpP
+                  , bbBoundTriv     = boundT
+                  }
+              else Nothing
+          else Nothing
   _ -> Nothing
+  where
+    trivUsesNone badSet tr = case tr of
+      VarTriv v -> not (S.member v badSet)
+      _         -> True
+
+    peelBoundAndFar t e1 acc2Vars = go [] (S.fromList (e1 : acc2Vars)) t
+      where
+        go accPrims badSet cur = case cur of
+          LetPrimCallT [(cmpV, BoolTy)] cmpP [boundT, VarTriv cmpRhs]
+            (IfT (VarTriv ifV)
+              (LetCallT False ((e2, CursorTy) : acc3Bnds) r2 (_ : VarTriv cFar : args2)
+                (RetValsT (VarTriv re2 : ret2Vs)))
+              (RetValsT (VarTriv re1 : ret1Vs)))
+            | r2 == fn
+            , ifV == cmpV
+            , length acc3Bnds == nAcc
+            , re2 == e2 && ret2Vs == map (VarTriv . fst) acc3Bnds
+            , re1 == e1 && ret1Vs == map VarTriv acc2Vars ->
+                Just (reverse accPrims, cmpP, boundT, cmpRhs, cFar, args2)
+          LetPrimCallT bnds prm rnds bod
+            | all (trivUsesNone badSet) rnds ->
+                go ((bnds, prm, rnds) : accPrims) badSet bod
+          _ -> Nothing
 
 --------------------------------------------------------------------------------
 -- * Emit Flat Indexed GPU Tree Traversal Functions
@@ -717,7 +784,7 @@ emitFlatTreeFn fenv gpuTrees flatFns sortFns ftf = do
         , "const unsigned char *_gib_smem_raw"
         , "int32_t _gib_idx"
         ] ++ extraParams
-      retTyStr   = emitTy (ftfValRetTy ftf)
+      retTyStr   = emitTy (ftfRetTy ftf)
       venv0      = M.fromList (ftfExtraArgs ftf)
 
       -- Emit SoA shared-memory pointer setup inside device function (MODE == 1)
@@ -786,16 +853,23 @@ emitFlatTreeFn fenv gpuTrees flatFns sortFns ftf = do
         , "}"
         ]
 
-    FlatBranchBound (accV, accTy) cmpP -> do
-      let fixedArgs = init (ftfExtraArgs ftf)
-          fixedTrivs = map (VarTriv . fst) fixedArgs
-          cmpOpStr = bbCmpOp cmpP
+    FlatBranchBound accParams stateParams pruneIdx cmpP -> do
+      let nAcc        = length accParams
+          prefixArgs  = take (length (ftfExtraArgs ftf) - nAcc) (ftfExtraArgs ftf)
+          prefixTrivs = map (VarTriv . fst) prefixArgs
+          (pruneV, pruneTy) = accParams !! pruneIdx
+          cmpOpStr    = bbCmpOp cmpP
+          retExpr     = case accParams of
+            [(v, _)] -> cidStr v
+            vs       -> "(" ++ retTyStr ++ ") {" ++ L.intercalate ", " (map (cidStr . fst) vs) ++ "}"
+          stStkDecls  = [ "    " ++ emitTy ty ++ " _stk_st_" ++ show i ++ "[64];"
+                        | ((_, ty), i) <- zip stateParams [0 :: Int ..] ]
       caseBlocks <- concat <$> mapM (\alt -> do
         let scLines = concatMap emitFieldRead (faiScalarBinds alt)
             venv'   = M.fromList [ (v, scalarKindToTy sk) | (v, sk, _) <- faiScalarBinds alt ] `M.union` venv0
         bodyLines <- if M.null (faiChildMap alt)
-                     then emitFlatBBLeafBody accV cmpOpStr venv' fenv sortFns (faiBody alt) 16
-                     else emitFlatBBNodeBody (ftfName ftf) accV (faiChildMap alt) fixedTrivs emitChildExpr venv' fenv sortFns (faiBody alt) 16
+                     then emitFlatBBLeafBody accParams stateParams pruneV cmpOpStr retExpr venv' fenv sortFns (faiBody alt) 16
+                     else emitFlatBBNodeBody (ftfName ftf) accParams stateParams prefixTrivs retExpr (faiChildMap alt) emitChildExpr venv' fenv sortFns (faiBody alt) 16
         pure $ [ "            case " ++ show (faiTag alt) ++ ": {" ] ++ scLines ++ bodyLines ++ [ "                break;", "            }" ]
         ) (ftfAlts ftf)
       pure $ unlines $
@@ -803,13 +877,14 @@ emitFlatTreeFn fenv gpuTrees flatFns sortFns ftf = do
         , "static __device__ __forceinline__ " ++ retTyStr ++ " " ++ fnGpuName ++ "(" ++ paramsStr ++ ") {"
         ] ++ soaSmemPtrs ++
         [ "    int32_t _stk_node[64];"
-        , "    " ++ emitTy accTy ++ " _stk_bound[64];"
-        , "    int _sp = 0;"
+        , "    " ++ emitTy pruneTy ++ " _stk_bound[64];"
+        ] ++ stStkDecls ++
+        [ "    int _sp = 0;"
         , "    while (true) {"
         ] ++ loadNodeLines ++
         [ "        switch (_gib_tag) {"
         ] ++ caseBlocks ++
-        [ "            default: return " ++ cidStr accV ++ ";"
+        [ "            default: return " ++ retExpr ++ ";"
         , "        }"
         , "    }"
         , "}"
@@ -892,20 +967,25 @@ emitFlatTailRecBody fn extraArgs childMap emitChildExpr venv fenv sortFns tl n =
   ErrT msg -> pure [ind n ++ "/* err: " ++ msg ++ " */ return 0;"]
   _ -> pure [ind n ++ "return 0;"]
 
-emitFlatBBLeafBody :: Var -> String -> VEnv -> FEnv -> S.Set Var -> Tail -> Int -> PassM [String]
-emitFlatBBLeafBody accV cmpOpStr venv fenv sortFns tl n = case tl of
-  RetValsT [_, valT] ->
-    pure [ ind n ++ cidStr accV ++ " = " ++ emitTriv venv valT ++ ";"
-         , ind n ++ "bool _found = false;"
+emitFlatBBLeafBody :: [(Var, Ty)] -> [(Var, Ty)] -> Var -> String -> String -> VEnv -> FEnv -> S.Set Var -> Tail -> Int -> PassM [String]
+emitFlatBBLeafBody accParams stateParams pruneV cmpOpStr retExpr venv fenv sortFns tl n = case tl of
+  RetValsT (_ : valTs) | length valTs == length accParams ->
+    let updAccs = [ ind n ++ cidStr v ++ " = " ++ emitTriv venv tr ++ ";"
+                  | ((v, _), tr) <- zip accParams valTs ]
+        popSts  = [ ind n ++ "        " ++ cidStr v ++ " = _stk_st_" ++ show i ++ "[_sp];"
+                  | ((v, _), i) <- zip stateParams [0 :: Int ..] ]
+    in pure $ updAccs ++
+         [ ind n ++ "bool _found = false;"
          , ind n ++ "while (_sp > 0) {"
          , ind n ++ "    --_sp;"
-         , ind n ++ "    if (_stk_bound[_sp] " ++ cmpOpStr ++ " " ++ cidStr accV ++ ") {"
+         , ind n ++ "    if (_stk_bound[_sp] " ++ cmpOpStr ++ " " ++ cidStr pruneV ++ ") {"
          , ind n ++ "        _gib_idx = _stk_node[_sp];"
-         , ind n ++ "        _found = true;"
+         ] ++ popSts ++
+         [ ind n ++ "        _found = true;"
          , ind n ++ "        break;"
          , ind n ++ "    }"
          , ind n ++ "}"
-         , ind n ++ "if (!_found) return " ++ cidStr accV ++ ";"
+         , ind n ++ "if (!_found) return " ++ retExpr ++ ";"
          , ind n ++ "continue;"
          ]
   LetCallT _ bnds rator rnds bod -> do
@@ -913,82 +993,99 @@ emitFlatBBLeafBody accV cmpOpStr venv fenv sortFns tl n = case tl of
         callExpr = cidStr rator ++ "(" ++ argsStr ++ ")"
         venv' = M.fromList bnds `M.union` venv
     pre <- emitSimpleCallBind bnds rator callExpr fenv n
-    bod' <- emitFlatBBLeafBody accV cmpOpStr venv' fenv sortFns bod n
+    bod' <- emitFlatBBLeafBody accParams stateParams pruneV cmpOpStr retExpr venv' fenv sortFns bod n
     pure (pre ++ bod')
   LetPrimCallT bnds prm rnds bod -> do
     let venv' = M.fromList bnds `M.union` venv
     pre  <- emitPrim True venv fenv sortFns bnds prm rnds n
-    bod' <- emitFlatBBLeafBody accV cmpOpStr venv' fenv sortFns bod n
+    bod' <- emitFlatBBLeafBody accParams stateParams pruneV cmpOpStr retExpr venv' fenv sortFns bod n
     pure (pre ++ bod')
   LetTrivT (v, ty, tr) bod -> do
     let venv' = M.insert v ty venv
-    bod' <- emitFlatBBLeafBody accV cmpOpStr venv' fenv sortFns bod n
+    bod' <- emitFlatBBLeafBody accParams stateParams pruneV cmpOpStr retExpr venv' fenv sortFns bod n
     pure ((ind n ++ emitTy ty ++ " " ++ cidStr v ++ " = " ++ emitTriv venv tr ++ ";") : bod')
   LetIfT bnds (tst, conT, elsT) bod -> do
     let decls = [ ind n ++ emitTy ty ++ " " ++ cidStr v ++ ";" | (v, ty) <- bnds ]
         venv' = M.fromList bnds `M.union` venv
     cLines <- emitTail True False Nothing venv fenv sortFns (rewriteReturns conT bnds) (ProdTy (map snd bnds)) (n + 4)
     eLines <- emitTail True False Nothing venv fenv sortFns (rewriteReturns elsT bnds) (ProdTy (map snd bnds)) (n + 4)
-    bLines <- emitFlatBBLeafBody accV cmpOpStr venv' fenv sortFns bod n
+    bLines <- emitFlatBBLeafBody accParams stateParams pruneV cmpOpStr retExpr venv' fenv sortFns bod n
     pure $ decls ++ [ind n ++ "if (" ++ emitTriv venv tst ++ ") {"] ++ cLines ++ [ind n ++ "} else {"] ++ eLines ++ [ind n ++ "}"] ++ bLines
   IfT tst conT elsT -> do
-    cLines <- emitFlatBBLeafBody accV cmpOpStr venv fenv sortFns conT (n + 4)
-    eLines <- emitFlatBBLeafBody accV cmpOpStr venv fenv sortFns elsT (n + 4)
+    cLines <- emitFlatBBLeafBody accParams stateParams pruneV cmpOpStr retExpr venv fenv sortFns conT (n + 4)
+    eLines <- emitFlatBBLeafBody accParams stateParams pruneV cmpOpStr retExpr venv fenv sortFns elsT (n + 4)
     pure $ [ind n ++ "if (" ++ emitTriv venv tst ++ ") {"] ++ cLines ++ [ind n ++ "} else {"] ++ eLines ++ [ind n ++ "}"]
-  _ -> pure [ind n ++ "return " ++ cidStr accV ++ ";"]
+  _ -> pure [ind n ++ "return " ++ retExpr ++ ";"]
 
-emitFlatBBNodeBody :: Var -> Var -> M.Map Var Int -> [Triv] -> (Int -> String) -> VEnv -> FEnv -> S.Set Var -> Tail -> Int -> PassM [String]
-emitFlatBBNodeBody fn accV childMap fixedTrivs emitChildExpr venv fenv sortFns tl n =
+emitFlatBBNodeBody :: Var -> [(Var, Ty)] -> [(Var, Ty)] -> [Triv] -> String -> M.Map Var Int -> (Int -> String) -> VEnv -> FEnv -> S.Set Var -> Tail -> Int -> PassM [String]
+emitFlatBBNodeBody fn accParams stateParams prefixTrivs retExpr childMap emitChildExpr venv fenv sortFns tl n =
   let childSet = M.keysSet childMap
-      emitArm BBArmMatch{bbNearChild, bbFarChild, bbInitAcc, bbBoundTriv} k =
+      nAcc     = length accParams
+      emitArm BBArmMatch{bbNearChild, bbFarChild, bbInitAccs, bbStateVals, bbPreBoundPrims, bbBoundTriv} k = do
         let nearIdx = childMap M.! bbNearChild
             farIdx  = childMap M.! bbFarChild
-        in [ ind k ++ cidStr accV ++ " = " ++ emitTriv venv bbInitAcc ++ ";"
-           , ind k ++ "int32_t _near_idx = " ++ emitChildExpr nearIdx ++ ";"
-           , ind k ++ "int32_t _far_idx = " ++ emitChildExpr farIdx ++ ";"
-           , ind k ++ "if (_sp < 64) {"
-           , ind k ++ "    _stk_node[_sp] = _far_idx;"
-           , ind k ++ "    _stk_bound[_sp] = " ++ emitTriv venv bbBoundTriv ++ ";"
-           , ind k ++ "    _sp++;"
-           , ind k ++ "}"
-           , ind k ++ "_gib_idx = _near_idx;"
-           , ind k ++ "continue;"
-           ]
+            goPre [] ve = pure ([], ve)
+            goPre ((bnds, prm, rnds):rest) ve = do
+              ls <- emitPrim True ve fenv sortFns bnds prm rnds k
+              (ls2, ve2) <- goPre rest (M.fromList bnds `M.union` ve)
+              pure (ls ++ ls2, ve2)
+        (preBoundLines, venvB) <- goPre bbPreBoundPrims venv
+        let updAccs = [ ind k ++ cidStr v ++ " = " ++ emitTriv venvB tr ++ ";"
+                      | ((v, _), tr) <- zip accParams bbInitAccs ]
+            pushSts = [ ind k ++ "    _stk_st_" ++ show i ++ "[_sp] = " ++ emitTriv venvB tr ++ ";"
+                      | (tr, i) <- zip bbStateVals [0 :: Int ..] ]
+            updSts  = [ ind k ++ cidStr v ++ " = " ++ emitTriv venvB tr ++ ";"
+                      | ((v, _), tr) <- zip stateParams bbStateVals ]
+        pure $ preBoundLines ++ updAccs ++
+          [ ind k ++ "int32_t _near_idx = " ++ emitChildExpr nearIdx ++ ";"
+          , ind k ++ "int32_t _far_idx = " ++ emitChildExpr farIdx ++ ";"
+          , ind k ++ "if (_sp < 64) {"
+          , ind k ++ "    _stk_node[_sp] = _far_idx;"
+          , ind k ++ "    _stk_bound[_sp] = " ++ emitTriv venvB bbBoundTriv ++ ";"
+          ] ++ pushSts ++
+          [ ind k ++ "    _sp++;"
+          , ind k ++ "}"
+          ] ++ updSts ++
+          [ ind k ++ "_gib_idx = _near_idx;"
+          , ind k ++ "continue;"
+          ]
   in case tl of
     LetCallT _ bnds rator rnds bod -> do
       let argsStr = L.intercalate ", " (map (emitTriv venv) rnds)
           callExpr = cidStr rator ++ "(" ++ argsStr ++ ")"
           venv' = M.fromList bnds `M.union` venv
       pre <- emitSimpleCallBind bnds rator callExpr fenv n
-      bod' <- emitFlatBBNodeBody fn accV childMap fixedTrivs emitChildExpr venv' fenv sortFns bod n
+      bod' <- emitFlatBBNodeBody fn accParams stateParams prefixTrivs retExpr childMap emitChildExpr venv' fenv sortFns bod n
       pure (pre ++ bod')
     LetPrimCallT bnds prm rnds bod -> do
       let venv' = M.fromList bnds `M.union` venv
       pre  <- emitPrim True venv fenv sortFns bnds prm rnds n
-      bod' <- emitFlatBBNodeBody fn accV childMap fixedTrivs emitChildExpr venv' fenv sortFns bod n
+      bod' <- emitFlatBBNodeBody fn accParams stateParams prefixTrivs retExpr childMap emitChildExpr venv' fenv sortFns bod n
       pure (pre ++ bod')
     LetTrivT (v, ty, tr) bod -> do
       let venv' = M.insert v ty venv
-      bod' <- emitFlatBBNodeBody fn accV childMap fixedTrivs emitChildExpr venv' fenv sortFns bod n
+      bod' <- emitFlatBBNodeBody fn accParams stateParams prefixTrivs retExpr childMap emitChildExpr venv' fenv sortFns bod n
       pure ((ind n ++ emitTy ty ++ " " ++ cidStr v ++ " = " ++ emitTriv venv tr ++ ";") : bod')
     LetIfT bnds (tst, conT, elsT) bod -> do
       let decls = [ ind n ++ emitTy ty ++ " " ++ cidStr v ++ ";" | (v, ty) <- bnds ]
           venv' = M.fromList bnds `M.union` venv
       cLines <- emitTail True False Nothing venv fenv sortFns (rewriteReturns conT bnds) (ProdTy (map snd bnds)) (n + 4)
       eLines <- emitTail True False Nothing venv fenv sortFns (rewriteReturns elsT bnds) (ProdTy (map snd bnds)) (n + 4)
-      bLines <- emitFlatBBNodeBody fn accV childMap fixedTrivs emitChildExpr venv' fenv sortFns bod n
+      bLines <- emitFlatBBNodeBody fn accParams stateParams prefixTrivs retExpr childMap emitChildExpr venv' fenv sortFns bod n
       pure $ decls ++ [ind n ++ "if (" ++ emitTriv venv tst ++ ") {"] ++ cLines ++ [ind n ++ "} else {"] ++ eLines ++ [ind n ++ "}"] ++ bLines
     IfT tst arm1 arm2
-      | Just m1 <- matchBBArm fn childSet fixedTrivs arm1
-      , Just m2 <- matchBBArm fn childSet fixedTrivs arm2 ->
+      | Just m1 <- matchBBArm fn childSet prefixTrivs nAcc arm1
+      , Just m2 <- matchBBArm fn childSet prefixTrivs nAcc arm2 -> do
+          a1 <- emitArm m1 (n + 4)
+          a2 <- emitArm m2 (n + 4)
           pure $ [ ind n ++ "if (" ++ emitTriv venv tst ++ ") {" ]
-                 ++ emitArm m1 (n + 4)
+                 ++ a1
                  ++ [ ind n ++ "} else {" ]
-                 ++ emitArm m2 (n + 4)
+                 ++ a2
                  ++ [ ind n ++ "}" ]
-    _ | Just m <- matchBBArm fn childSet fixedTrivs tl ->
-          pure (emitArm m n)
-    _ -> pure [ ind n ++ "return " ++ cidStr accV ++ ";" ]
+    _ | Just m <- matchBBArm fn childSet prefixTrivs nAcc tl ->
+          emitArm m n
+    _ -> pure [ ind n ++ "return " ++ retExpr ++ ";" ]
 
 emitFlatGeneralBody :: Var -> M.Map Var Int -> (Int -> String) -> VEnv -> FEnv -> S.Set Var -> Tail -> Int -> PassM [String]
 emitFlatGeneralBody fn childMap emitChildExpr venv fenv sortFns tl n = case tl of
@@ -1271,6 +1368,7 @@ findTreeArgInStep flatFns paramSet = go
         | Just ftf <- M.lookup rator flatFns
         , S.member c paramSet -> Just (c, ftfTyCon ftf)
         | otherwise -> go bod
+      LetCallT _ _ _ _ bod -> go bod
       LetPrimCallT _ _ _ b -> go b
       LetTrivT _ b -> go b
       LetIfT _ (_, a, b) c -> go a `orElse` go b `orElse` go c
@@ -1470,21 +1568,24 @@ type FEnv = M.Map Var ([Ty], Ty)
 
 emitFunProto :: S.Set Var -> S.Set Var -> M.Map Var VectorLoopInfo -> FunDecl -> [String]
 emitFunProto devFns sortFns vecLoops FunDecl{funName, funArgs, funRetTy} =
-  let isDev = S.member funName devFns && not (M.member funName vecLoops)
-      qual  = if isDev then "__host__ __device__ " else ""
-      argsS = if S.member funName sortFns
-              then L.intercalate ", " [ "const void *" ++ cidStr v | (v, _) <- funArgs ]
-              else L.intercalate ", " [ emitTy t ++ " " ++ cidStr v | (v, t) <- funArgs ]
-  in [ qual ++ emitTy funRetTy ++ " " ++ cidStr funName ++ "(" ++ argsS ++ ");" ]
+  let isSort = S.member funName sortFns
+      isDev  = S.member funName devFns && not (M.member funName vecLoops) && not isSort
+      qual   = if isDev then "__host__ __device__ " else ""
+      retStr = if isSort then "int" else emitTy funRetTy
+      argsS  = if isSort
+               then L.intercalate ", " [ "const void *" ++ cidStr v | (v, _) <- funArgs ]
+               else L.intercalate ", " [ emitTy t ++ " " ++ cidStr v | (v, t) <- funArgs ]
+  in [ qual ++ retStr ++ " " ++ cidStr funName ++ "(" ++ argsS ++ ");" ]
 
 emitFunDef :: FEnv -> S.Set Var -> M.Map GL.TyCon GpuTreeDesc -> M.Map Var FlatTreeFn -> S.Set Var -> M.Map Var VectorLoopInfo -> FunDecl -> PassM String
 emitFunDef fenv devFns gpuTrees flatFns sortFns vecLoops fn@FunDecl{funName, funArgs, funRetTy, funBody} =
   case M.lookup funName vecLoops of
     Just vli -> emitVectorLoopKernelAndHost fenv gpuTrees flatFns sortFns fn vli
     Nothing  -> do
-      let isDev  = S.member funName devFns
+      let isSort = S.member funName sortFns
+          isDev  = S.member funName devFns && not isSort
           qual   = if isDev then "__host__ __device__ " else ""
-          isSort = S.member funName sortFns
+          retStr = if isSort then "int" else emitTy funRetTy
           venv   = M.fromList funArgs
           argsS  = if isSort
                    then L.intercalate ", " [ "const void *_sort_arg_" ++ show i | (_, i) <- zip funArgs [0 :: Int ..] ]
@@ -1498,9 +1599,72 @@ emitFunDef fenv devFns gpuTrees flatFns sortFns vecLoops fn@FunDecl{funName, fun
           tcoLbl = if useTco then ["__gib_tco_loop: ;"] else []
       bodyLines <- emitTail isDev False tcoCtx venv fenv sortFns funBody funRetTy 4
       pure $ unlines $
-        [ qual ++ emitTy funRetTy ++ " " ++ cidStr funName ++ "(" ++ argsS ++ ") {" ]
+        [ qual ++ retStr ++ " " ++ cidStr funName ++ "(" ++ argsS ++ ") {" ]
         ++ sortUnpack ++ tcoLbl ++ bodyLines ++
         [ "}" ]
+
+data SubWarpKDInfo = SubWarpKDInfo
+  { swNodeTags :: [GL.Tag]
+  , swPtsParam :: Var
+  , swQsParam  :: Var
+  , swDimParam :: Var
+  , swOutParam :: Var
+  }
+
+detectSubWarpKD :: GpuTreeDesc -> M.Map Var FlatTreeFn -> FEnv -> [(Var, Ty)] -> Var -> VectorLoopInfo -> Maybe SubWarpKDInfo
+detectSubWarpKD gtd flatFns fenv funArgs treeCurV vli = do
+  (rator, callRest) <- findFlatCall (vliStepBody vli)
+  ftf <- M.lookup rator flatFns
+  case ftfRecKind ftf of
+    FlatBranchBound [(_, FloatTy), (_, IntTy)] [(_, IntTy)] 0 LtP -> do
+      let emptyCons = [ gcdTag c | c <- M.elems (gtdCons gtd), gcdNumPacked c == 0, null (gcdScalars c) ]
+          nodeCons  = [ gcdTag c | c <- M.elems (gtdCons gtd), gcdNumPacked c == 2
+                                 , gcdScalars c == [(GSInt, "i0"), (GSFloat, "f0")] ]
+      if null emptyCons || null nodeCons || not (any altCallsSqDist (ftfAlts ftf))
+        then Nothing
+        else do
+          let argMap    = M.fromList funArgs
+              vecFloats = [ v | VarTriv v <- callRest, M.lookup v argMap == Just (VectorTy FloatTy) ]
+              intDims   = [ v | VarTriv v <- callRest, M.lookup v argMap == Just IntTy
+                              , v /= vliIdxParam vli, v /= vliEndParam vli ]
+          case (vecFloats, intDims, M.lookup (vliVecParam vli) argMap) of
+            (ptsV : qsV : _, dimV : _, Just (VectorTy IntTy)) ->
+              Just SubWarpKDInfo
+                { swNodeTags = nodeCons
+                , swPtsParam = ptsV
+                , swQsParam  = qsV
+                , swDimParam = dimV
+                , swOutParam = vliVecParam vli
+                }
+            _ -> Nothing
+    _ -> Nothing
+  where
+    findFlatCall tl = case tl of
+      LetCallT _ _ r (_ : VarTriv c : rest) bod
+        | M.member r flatFns && c == treeCurV -> Just (r, rest)
+        | otherwise -> findFlatCall bod
+      LetCallT _ _ _ _ bod -> findFlatCall bod
+      LetPrimCallT _ _ _ b -> findFlatCall b
+      LetTrivT _ b -> findFlatCall b
+      LetIfT _ (_, a, b) c -> orE (findFlatCall a) (orE (findFlatCall b) (findFlatCall c))
+      IfT _ a b -> orE (findFlatCall a) (findFlatCall b)
+      _ -> Nothing
+    orE (Just x) _ = Just x
+    orE Nothing  y = y
+
+    altCallsSqDist alt = not (M.null (faiChildMap alt)) && checkSq (faiBody alt)
+    checkSq tl = case tl of
+      LetCallT _ [(_, FloatTy)] r rnds bod ->
+        case M.lookup r fenv of
+          Just ([VectorTy FloatTy, IntTy, VectorTy FloatTy, IntTy, IntTy, IntTy, FloatTy], FloatTy)
+            | length rnds == 7 -> True
+          _ -> checkSq bod
+      LetCallT _ _ _ _ bod -> checkSq bod
+      LetPrimCallT _ _ _ b -> checkSq b
+      LetTrivT _ b -> checkSq b
+      LetIfT _ (_, a, b) c -> checkSq a || checkSq b || checkSq c
+      IfT _ a b -> checkSq a || checkSq b
+      _ -> False
 
 emitVectorLoopKernelAndHost :: FEnv -> M.Map GL.TyCon GpuTreeDesc -> M.Map Var FlatTreeFn -> S.Set Var -> FunDecl -> VectorLoopInfo -> PassM String
 emitVectorLoopKernelAndHost fenv gpuTrees flatFns sortFns FunDecl{funName, funArgs, funRetTy} vli = do
@@ -1526,6 +1690,7 @@ emitVectorLoopKernelAndHost fenv gpuTrees flatFns sortFns FunDecl{funName, funAr
           treeStruct = "GibGpuTree_" ++ tc
           convFn     = "gib_convert_" ++ tc ++ "_to_gpu"
           kernName   = cidStr funName ++ "_layout_kernel"
+          swKernName = cidStr funName ++ "_subwarp_kernel"
           sFields    = gpuTreeScalarFields gtd
           childFlds  = [ ("int32_t", "c" ++ show k, 4) | k <- [0 .. gtdMaxArity gtd - 1] ]
           allSoAFlds = sFields ++ childFlds ++ [("uint8_t", "tag", 1)]
@@ -1554,9 +1719,198 @@ emitVectorLoopKernelAndHost fenv gpuTrees flatFns sortFns FunDecl{funName, funAr
                   go rest ("(" ++ acc ++ " + (((size_t)_gib_gpu_tree.smem_nodes * sizeof(" ++ cty ++ ") + 15ULL) & ~15ULL))")
             in go allSoAFlds "0ULL"
 
+          mSubWarp = detectSubWarpKD gtd flatFns fenv funArgs treeCurV vli
+
+          subWarpKernDef = case mSubWarp of
+            Nothing -> []
+            Just SubWarpKDInfo{swNodeTags} ->
+              let nodeCond = L.intercalate " || " [ "_gib_tag == " ++ show t | t <- swNodeTags ]
+              in
+              [ "template <int LAYOUT_MODE, int SW>"
+              , "__global__ void __launch_bounds__(128) " ++ swKernName ++ "("
+              , "    " ++ treeStruct ++ " _gib_tree,"
+              , "    const GibFloat * __restrict__ _pts_data, GibInt _pts_low,"
+              , "    const GibFloat * __restrict__ _qs_data,  GibInt _qs_low,"
+              , "    GibInt _d, GibInt _j0, GibInt _n_end,"
+              , "    GibInt * __restrict__ _out_data, GibInt _out_low)"
+              , "{"
+              , "    const GibInt _tid = (GibInt)blockIdx.x * (GibInt)blockDim.x + (GibInt)threadIdx.x;"
+              , "    const GibInt _q_gid = _tid / SW;"
+              , "    const int _lane = (int)(_tid & (SW - 1));"
+              , "    const GibInt _total_n = _n_end - _j0;"
+              , "    if (_q_gid >= _total_n) return;"
+              , "    const int _lane_base = ((int)threadIdx.x & 31) & ~(SW - 1);"
+              , "    const unsigned _sub_mask = (SW == 32) ? 0xffffffffu : (((1u << SW) - 1u) << _lane_base);"
+              , "    const GibInt _my_j = _j0 + _q_gid;"
+              , "    const GibInt _qb = _qs_low + _my_j * _d;"
+              , "    GibFloat _q0 = (_lane < _d) ? __ldg(&_qs_data[_qb + _lane]) : 0.0f;"
+              , "    GibFloat _q1 = (_lane + SW < _d) ? __ldg(&_qs_data[_qb + _lane + SW]) : 0.0f;"
+              , "    GibFloat _bestD = 0.0f;"
+              , "    if (_lane < _d) { GibFloat _dv = __ldg(&_pts_data[_pts_low + _lane]) - _q0; _bestD += _dv * _dv; }"
+              , "    if (_lane + SW < _d) { GibFloat _dv = __ldg(&_pts_data[_pts_low + _lane + SW]) - _q1; _bestD += _dv * _dv; }"
+              , "    if (_d > 2 * SW) {"
+              , "        for (int _k = _lane + 2 * SW; _k < _d; _k += SW) {"
+              , "            GibFloat _dv = __ldg(&_pts_data[_pts_low + _k]) - __ldg(&_qs_data[_qb + _k]);"
+              , "            _bestD += _dv * _dv;"
+              , "        }"
+              , "    }"
+              , "    for (int _off = SW >> 1; _off > 0; _off >>= 1) _bestD += __shfl_xor_sync(_sub_mask, _bestD, _off, SW);"
+              , "    GibInt _bestI = 0;"
+              , "    int _axis = 0;"
+              , "    int32_t _gib_idx = 0;"
+              , "    extern __shared__ unsigned char _sw_smem[];"
+              , "    const int _n_sw_blk = (int)blockDim.x / SW;"
+              , "    const int _sw_in_blk = (int)threadIdx.x / SW;"
+              , "    int32_t  *_s_node  = (int32_t  *)_sw_smem;"
+              , "    GibFloat *_s_bound = (GibFloat *)(_s_node + 32 * _n_sw_blk);"
+              , "    uint8_t  *_s_axis  = (uint8_t  *)(_s_bound + 32 * _n_sw_blk);"
+              , "    int _sp = 0;"
+              , "    while (true) {"
+              , "        " ++ flatStruct ++ " _nd_aos = {};"
+              , "        " ++ eytzStruct ++ " _nd_eytz = {};"
+              , "        uint8_t _gib_tag;"
+              , "        if constexpr (LAYOUT_MODE == 0) {"
+              , "            _nd_aos = gib_ldg_struct(&_gib_tree.d_aos[_gib_idx]);"
+              , "            _gib_tag = _nd_aos.tag;"
+              , "        } else {"
+              , "            _nd_eytz = gib_ldg_struct(&_gib_tree.d_eytz[_gib_idx]);"
+              , "            _gib_tag = _nd_eytz.tag;"
+              , "        }"
+              , "        if (" ++ nodeCond ++ ") {"
+              , "            GibInt _p_idx = (LAYOUT_MODE == 0) ? _nd_aos.i0 : _nd_eytz.i0;"
+              , "            GibFloat _split_v = (LAYOUT_MODE == 0) ? _nd_aos.f0 : _nd_eytz.f0;"
+              , "            GibInt _pb = _pts_low + _p_idx * _d;"
+              , "            GibFloat _dist = 0.0f;"
+              , "            if (_lane < _d) { GibFloat _dv = __ldg(&_pts_data[_pb + _lane]) - _q0; _dist += _dv * _dv; }"
+              , "            if (_lane + SW < _d) { GibFloat _dv = __ldg(&_pts_data[_pb + _lane + SW]) - _q1; _dist += _dv * _dv; }"
+              , "            if (_d > 2 * SW) {"
+              , "                for (int _k = _lane + 2 * SW; _k < _d; _k += SW) {"
+              , "                    GibFloat _dv = __ldg(&_pts_data[_pb + _k]) - __ldg(&_qs_data[_qb + _k]);"
+              , "                    _dist += _dv * _dv;"
+              , "                }"
+              , "            }"
+              , "            for (int _off = SW >> 1; _off > 0; _off >>= 1) _dist += __shfl_xor_sync(_sub_mask, _dist, _off, SW);"
+              , "            if (_dist < _bestD) { _bestD = _dist; _bestI = _p_idx; }"
+              , "            GibFloat _qv = (_axis < SW) ? __shfl_sync(_sub_mask, _q0, _lane_base + _axis)"
+              , "                         : ((_axis < 2 * SW) ? __shfl_sync(_sub_mask, _q1, _lane_base + (_axis - SW))"
+              , "                                             : __ldg(&_qs_data[_qb + _axis]));"
+              , "            GibFloat _diff = _qv - _split_v;"
+              , "            int _axis2 = _axis + 1; if (_axis2 >= (int)_d) _axis2 = 0;"
+              , "            int32_t _c0 = (LAYOUT_MODE == 0) ? _nd_aos.c0 : ((_gib_idx << 1) + 1);"
+              , "            int32_t _c1 = (LAYOUT_MODE == 0) ? _nd_aos.c1 : ((_gib_idx << 1) + 2);"
+              , "            int32_t _near_idx = (_diff < 0.0f) ? _c0 : _c1;"
+              , "            int32_t _far_idx  = (_diff < 0.0f) ? _c1 : _c0;"
+              , "            GibFloat _d2 = _diff * _diff;"
+              , "            if (_d2 < _bestD && _sp < 32) {"
+              , "                if (_lane == 0) {"
+              , "                    int _slot = _sp * _n_sw_blk + _sw_in_blk;"
+              , "                    _s_node[_slot]  = _far_idx;"
+              , "                    _s_bound[_slot] = _d2;"
+              , "                    _s_axis[_slot]  = (uint8_t)_axis2;"
+              , "                }"
+              , "                __syncwarp(_sub_mask);"
+              , "                _sp++;"
+              , "            }"
+              , "            _axis = _axis2;"
+              , "            _gib_idx = _near_idx;"
+              , "            continue;"
+              , "        }"
+              , "        bool _found = false;"
+              , "        while (_sp > 0) {"
+              , "            --_sp;"
+              , "            int _slot = _sp * _n_sw_blk + _sw_in_blk;"
+              , "            if (_s_bound[_slot] < _bestD) {"
+              , "                _gib_idx = _s_node[_slot];"
+              , "                _axis = (int)_s_axis[_slot];"
+              , "                _found = true;"
+              , "                break;"
+              , "            }"
+              , "        }"
+              , "        if (!_found) break;"
+              , "    }"
+              , "    if (_lane == 0) _out_data[_out_low + _my_j] = _bestI;"
+              , "}"
+              , ""
+              ]
+
+          subWarpHostDispatch = case mSubWarp of
+            Nothing -> []
+            Just SubWarpKDInfo{swPtsParam, swQsParam, swDimParam, swOutParam} ->
+              [ "        if (_gib_gpu_tree.max_depth < 32 && (_gib_gpu_tree.actual_mode == GIB_LAYOUT_EYTZINGER || _gib_gpu_tree.actual_mode == GIB_LAYOUT_BFS_AOS) && !(getenv(\"GIBBON_GPU_NO_SUBWARP\") && atoi(getenv(\"GIBBON_GPU_NO_SUBWARP\")))) {"
+              , "            int _sw = (" ++ cidStr swDimParam ++ " <= 4) ? 4 : ((" ++ cidStr swDimParam ++ " <= 16) ? 8 : 16);"
+              , "            const char *_sw_env = getenv(\"GIBBON_GPU_SUBWARP\");"
+              , "            if (_sw_env && _sw_env[0]) { int _v = atoi(_sw_env); if (_v == 4 || _v == 8 || _v == 16 || _v == 32) _sw = _v; }"
+              , "            int _sbs = 128;"
+              , "            size_t _ssmem = (size_t)32 * (_sbs / _sw) * (sizeof(int32_t) + sizeof(GibFloat) + 4);"
+              , "            int _ndev = gib_cuda_num_devices();"
+              , "            if (_ndev > 1 && _gib_n >= 2048) {"
+              , "                static cudaStream_t _mg_streams[8] = {0};"
+              , "                static GibInt *_mg_out_d[8] = {0};"
+              , "                static GibInt *_mg_out_h[8] = {0};"
+              , "                static size_t _mg_out_cap[8] = {0};"
+              , "                GibInt _chunk = (_gib_n + _ndev - 1) / _ndev;"
+              , "                for (int _di = 0; _di < _ndev; _di++) {"
+              , "                    GibInt _lo = " ++ cidStr idxV ++ " + _di * _chunk;"
+              , "                    GibInt _hi = _lo + _chunk; if (_hi > " ++ cidStr endV ++ ") _hi = " ++ cidStr endV ++ ";"
+              , "                    if (_lo >= _hi) continue;"
+              , "                    gib_cuda_check(cudaSetDevice(_di), \"mg setDevice\");"
+              , "                    if (!_mg_streams[_di]) gib_cuda_check(cudaStreamCreate(&_mg_streams[_di]), \"mg stream\");"
+              , "                    " ++ treeStruct ++ " _dt = " ++ convFn ++ "_dev(" ++ cidStr treeCurV ++ ", _req_mode, _di);"
+              , "                    const GibFloat *_dp = (const GibFloat *)gib_cuda_vec_dev_ptr(" ++ cidStr swPtsParam ++ ", _di);"
+              , "                    const GibFloat *_dq = (const GibFloat *)gib_cuda_vec_dev_ptr(" ++ cidStr swQsParam ++ ", _di);"
+              , "                    size_t _ob = (size_t)(_hi - _lo) * sizeof(GibInt);"
+              , "                    if (_mg_out_cap[_di] < _ob) { if (_mg_out_d[_di]) cudaFree(_mg_out_d[_di]); if (_mg_out_h[_di]) cudaFreeHost(_mg_out_h[_di]); gib_cuda_check(cudaMalloc(&_mg_out_d[_di], _ob), \"mg out\"); gib_cuda_check(cudaMallocHost(&_mg_out_h[_di], _ob), \"mg out h\"); _mg_out_cap[_di] = _ob; }"
+              , "                    int _sgs = (int)(((_hi - _lo) * _sw + _sbs - 1) / _sbs);"
+              , "                    if (_dt.actual_mode == GIB_LAYOUT_EYTZINGER) {"
+              , "                        if (_sw == 4) " ++ swKernName ++ "<2, 4><<<_sgs, _sbs, _ssmem, _mg_streams[_di]>>>(_dt, _dp, " ++ cidStr swPtsParam ++ "->lower, _dq, " ++ cidStr swQsParam ++ "->lower, " ++ cidStr swDimParam ++ ", _lo, _hi, _mg_out_d[_di], -_lo);"
+              , "                        else if (_sw == 8) " ++ swKernName ++ "<2, 8><<<_sgs, _sbs, _ssmem, _mg_streams[_di]>>>(_dt, _dp, " ++ cidStr swPtsParam ++ "->lower, _dq, " ++ cidStr swQsParam ++ "->lower, " ++ cidStr swDimParam ++ ", _lo, _hi, _mg_out_d[_di], -_lo);"
+              , "                        else if (_sw == 16) " ++ swKernName ++ "<2, 16><<<_sgs, _sbs, _ssmem, _mg_streams[_di]>>>(_dt, _dp, " ++ cidStr swPtsParam ++ "->lower, _dq, " ++ cidStr swQsParam ++ "->lower, " ++ cidStr swDimParam ++ ", _lo, _hi, _mg_out_d[_di], -_lo);"
+              , "                        else " ++ swKernName ++ "<2, 32><<<_sgs, _sbs, _ssmem, _mg_streams[_di]>>>(_dt, _dp, " ++ cidStr swPtsParam ++ "->lower, _dq, " ++ cidStr swQsParam ++ "->lower, " ++ cidStr swDimParam ++ ", _lo, _hi, _mg_out_d[_di], -_lo);"
+              , "                    } else {"
+              , "                        if (_sw == 4) " ++ swKernName ++ "<0, 4><<<_sgs, _sbs, _ssmem, _mg_streams[_di]>>>(_dt, _dp, " ++ cidStr swPtsParam ++ "->lower, _dq, " ++ cidStr swQsParam ++ "->lower, " ++ cidStr swDimParam ++ ", _lo, _hi, _mg_out_d[_di], -_lo);"
+              , "                        else if (_sw == 8) " ++ swKernName ++ "<0, 8><<<_sgs, _sbs, _ssmem, _mg_streams[_di]>>>(_dt, _dp, " ++ cidStr swPtsParam ++ "->lower, _dq, " ++ cidStr swQsParam ++ "->lower, " ++ cidStr swDimParam ++ ", _lo, _hi, _mg_out_d[_di], -_lo);"
+              , "                        else if (_sw == 16) " ++ swKernName ++ "<0, 16><<<_sgs, _sbs, _ssmem, _mg_streams[_di]>>>(_dt, _dp, " ++ cidStr swPtsParam ++ "->lower, _dq, " ++ cidStr swQsParam ++ "->lower, " ++ cidStr swDimParam ++ ", _lo, _hi, _mg_out_d[_di], -_lo);"
+              , "                        else " ++ swKernName ++ "<0, 32><<<_sgs, _sbs, _ssmem, _mg_streams[_di]>>>(_dt, _dp, " ++ cidStr swPtsParam ++ "->lower, _dq, " ++ cidStr swQsParam ++ "->lower, " ++ cidStr swDimParam ++ ", _lo, _hi, _mg_out_d[_di], -_lo);"
+              , "                    }"
+              , "                    gib_cuda_check(cudaMemcpyAsync(_mg_out_h[_di], _mg_out_d[_di], _ob, cudaMemcpyDeviceToHost, _mg_streams[_di]), \"mg d2h\");"
+              , "                }"
+              , "                for (int _di = 0; _di < _ndev; _di++) {"
+              , "                    GibInt _lo = " ++ cidStr idxV ++ " + _di * _chunk;"
+              , "                    GibInt _hi = _lo + _chunk; if (_hi > " ++ cidStr endV ++ ") _hi = " ++ cidStr endV ++ ";"
+              , "                    if (_lo >= _hi) continue;"
+              , "                    cudaSetDevice(_di);"
+              , "                    gib_cuda_check(cudaStreamSynchronize(_mg_streams[_di]), \"mg sync\");"
+              , "                    memcpy((GibInt *)" ++ cidStr swOutParam ++ "->data + " ++ cidStr swOutParam ++ "->lower + _lo, _mg_out_h[_di], (size_t)(_hi - _lo) * sizeof(GibInt));"
+              , "                }"
+              , "                cudaSetDevice(gib_cuda_device_id);"
+              , "            } else {"
+              , "                static GibInt *_sg_out_d = NULL; static size_t _sg_out_cap = 0;"
+              , "                const GibFloat *_dp = (const GibFloat *)gib_cuda_vec_dev_ptr(" ++ cidStr swPtsParam ++ ", gib_cuda_device_id);"
+              , "                const GibFloat *_dq = (const GibFloat *)gib_cuda_vec_dev_ptr(" ++ cidStr swQsParam ++ ", gib_cuda_device_id);"
+              , "                size_t _ob = (size_t)_gib_n * sizeof(GibInt);"
+              , "                if (_sg_out_cap < _ob) { if (_sg_out_d) cudaFree(_sg_out_d); gib_cuda_check(cudaMalloc(&_sg_out_d, _ob), \"sg out\"); _sg_out_cap = _ob; }"
+              , "                int _sgs = (int)((_gib_n * _sw + _sbs - 1) / _sbs);"
+              , "                if (_gib_gpu_tree.actual_mode == GIB_LAYOUT_EYTZINGER) {"
+              , "                    if (_sw == 4) " ++ swKernName ++ "<2, 4><<<_sgs, _sbs, _ssmem>>>(_gib_gpu_tree, _dp, " ++ cidStr swPtsParam ++ "->lower, _dq, " ++ cidStr swQsParam ++ "->lower, " ++ cidStr swDimParam ++ ", " ++ cidStr idxV ++ ", " ++ cidStr endV ++ ", _sg_out_d, -" ++ cidStr idxV ++ ");"
+              , "                    else if (_sw == 8) " ++ swKernName ++ "<2, 8><<<_sgs, _sbs, _ssmem>>>(_gib_gpu_tree, _dp, " ++ cidStr swPtsParam ++ "->lower, _dq, " ++ cidStr swQsParam ++ "->lower, " ++ cidStr swDimParam ++ ", " ++ cidStr idxV ++ ", " ++ cidStr endV ++ ", _sg_out_d, -" ++ cidStr idxV ++ ");"
+              , "                    else if (_sw == 16) " ++ swKernName ++ "<2, 16><<<_sgs, _sbs, _ssmem>>>(_gib_gpu_tree, _dp, " ++ cidStr swPtsParam ++ "->lower, _dq, " ++ cidStr swQsParam ++ "->lower, " ++ cidStr swDimParam ++ ", " ++ cidStr idxV ++ ", " ++ cidStr endV ++ ", _sg_out_d, -" ++ cidStr idxV ++ ");"
+              , "                    else " ++ swKernName ++ "<2, 32><<<_sgs, _sbs, _ssmem>>>(_gib_gpu_tree, _dp, " ++ cidStr swPtsParam ++ "->lower, _dq, " ++ cidStr swQsParam ++ "->lower, " ++ cidStr swDimParam ++ ", " ++ cidStr idxV ++ ", " ++ cidStr endV ++ ", _sg_out_d, -" ++ cidStr idxV ++ ");"
+              , "                } else {"
+              , "                    if (_sw == 4) " ++ swKernName ++ "<0, 4><<<_sgs, _sbs, _ssmem>>>(_gib_gpu_tree, _dp, " ++ cidStr swPtsParam ++ "->lower, _dq, " ++ cidStr swQsParam ++ "->lower, " ++ cidStr swDimParam ++ ", " ++ cidStr idxV ++ ", " ++ cidStr endV ++ ", _sg_out_d, -" ++ cidStr idxV ++ ");"
+              , "                    else if (_sw == 8) " ++ swKernName ++ "<0, 8><<<_sgs, _sbs, _ssmem>>>(_gib_gpu_tree, _dp, " ++ cidStr swPtsParam ++ "->lower, _dq, " ++ cidStr swQsParam ++ "->lower, " ++ cidStr swDimParam ++ ", " ++ cidStr idxV ++ ", " ++ cidStr endV ++ ", _sg_out_d, -" ++ cidStr idxV ++ ");"
+              , "                    else if (_sw == 16) " ++ swKernName ++ "<0, 16><<<_sgs, _sbs, _ssmem>>>(_gib_gpu_tree, _dp, " ++ cidStr swPtsParam ++ "->lower, _dq, " ++ cidStr swQsParam ++ "->lower, " ++ cidStr swDimParam ++ ", " ++ cidStr idxV ++ ", " ++ cidStr endV ++ ", _sg_out_d, -" ++ cidStr idxV ++ ");"
+              , "                    else " ++ swKernName ++ "<0, 32><<<_sgs, _sbs, _ssmem>>>(_gib_gpu_tree, _dp, " ++ cidStr swPtsParam ++ "->lower, _dq, " ++ cidStr swQsParam ++ "->lower, " ++ cidStr swDimParam ++ ", " ++ cidStr idxV ++ ", " ++ cidStr endV ++ ", _sg_out_d, -" ++ cidStr idxV ++ ");"
+              , "                }"
+              , "                gib_cuda_check(cudaGetLastError(), \"" ++ swKernName ++ " launch\");"
+              , "                gib_cuda_check(cudaMemcpy((GibInt *)" ++ cidStr swOutParam ++ "->data + " ++ cidStr swOutParam ++ "->lower + " ++ cidStr idxV ++ ", _sg_out_d, _ob, cudaMemcpyDeviceToHost), \"" ++ swKernName ++ " d2h\");"
+              , "            }"
+              ] ++ fbBase ++
+              [ "        }" ]
+
       kernStepLines <- emitKernelStepWithFlatTree flatFns treeCurV venv fenv sortFns (vliStepBody vli) 8
 
       pure $ unlines $
+        subWarpKernDef ++
         [ "template <int LAYOUT_MODE>"
         , "__global__ void __launch_bounds__(256) " ++ kernName ++ "(" ++ kernParams ++ ") {"
         , "    extern __shared__ unsigned char _gib_smem_raw[];"
@@ -1589,9 +1943,10 @@ emitVectorLoopKernelAndHost fenv gpuTrees flatFns sortFns FunDecl{funName, funAr
         , "    if (_gib_n >= gib_cuda_threshold()" ++ noAliasCond ++ ") {"
         , "        GibGpuLayoutMode _req_mode = gib_cuda_get_layout_mode();"
         , "        " ++ treeStruct ++ " _gib_gpu_tree = " ++ convFn ++ "(" ++ cidStr treeCurV ++ ", _req_mode);"
-        , "        if (_gib_gpu_tree.max_depth < 64) {"
+        ] ++ subWarpHostDispatch ++
+        [ "        if (_gib_gpu_tree.max_depth < 64) {"
         , "        gib_cuda_prefetch_all();"
-        , "        int _bs = gib_cuda_block_size();"
+        , "        int _bs = gib_cuda_block_size_for(_gib_n);"
         , "        int _gs = (int)((_gib_n + _bs - 1) / _bs);"
         , "        if (_gib_gpu_tree.actual_mode == GIB_LAYOUT_EYTZINGER) {"
         , "            size_t _smem = (size_t)_gib_gpu_tree.smem_nodes * sizeof(" ++ eytzStruct ++ ");"
@@ -1632,7 +1987,7 @@ emitVectorLoopKernelAndHost fenv gpuTrees flatFns sortFns FunDecl{funName, funAr
         , "    GibInt _gib_n = " ++ cidStr endV ++ " - " ++ cidStr idxV ++ ";"
         , "    if (_gib_n >= gib_cuda_threshold()" ++ noAliasCond ++ ") {"
         , "        gib_cuda_prefetch_all();"
-        , "        int _bs = gib_cuda_block_size();"
+        , "        int _bs = gib_cuda_block_size_for(_gib_n);"
         , "        int _gs = (int)((_gib_n + _bs - 1) / _bs);"
         , "        " ++ kernName ++ "<<<_gs, _bs>>>(" ++ kernCallArgs ++ ");"
         , "        gib_cuda_check(cudaGetLastError(), \"" ++ kernName ++ " launch\");"
@@ -1649,13 +2004,25 @@ emitVectorLoopKernelAndHost fenv gpuTrees flatFns sortFns FunDecl{funName, funAr
 emitKernelStepWithFlatTree :: M.Map Var FlatTreeFn -> Var -> VEnv -> FEnv -> S.Set Var -> Tail -> Int -> PassM [String]
 emitKernelStepWithFlatTree flatFns treeCurV venv fenv sortFns tl n = case tl of
   RetValsT [] -> pure []
-  LetCallT _ [(e', CursorTy), (v', vTy)] rator (_ : VarTriv c : rest) bod
-    | M.member rator flatFns && c == treeCurV -> do
+  LetCallT _ ((e', CursorTy) : valBnds) rator (_ : VarTriv c : rest) bod
+    | Just ftf <- M.lookup rator flatFns
+    , c == treeCurV
+    , length valBnds == length (ftfValRetTys ftf) -> do
         let argsStr = L.intercalate ", " $
               [ "_gib_tree", "_gib_smem_raw", "0" ] ++ map (emitTriv venv) rest
-            pre = [ ind n ++ "GibCursor " ++ cidStr e' ++ " = NULL;"
-                  , ind n ++ emitTy vTy ++ " " ++ cidStr v' ++ " = " ++ cidStr rator ++ "_gpu<LAYOUT_MODE>(" ++ argsStr ++ ");" ]
-            venv' = M.fromList [(e', CursorTy), (v', vTy)] `M.union` venv
+            callExpr = cidStr rator ++ "_gpu<LAYOUT_MODE>(" ++ argsStr ++ ")"
+            pre = case valBnds of
+              [(v', vTy)] ->
+                [ ind n ++ "GibCursor " ++ cidStr e' ++ " = NULL;"
+                , ind n ++ emitTy vTy ++ " " ++ cidStr v' ++ " = " ++ callExpr ++ ";" ]
+              _ ->
+                let retTyS = emitTy (ftfRetTy ftf)
+                    tmpNm  = "_gib_fres_" ++ cidStr e'
+                in [ ind n ++ "GibCursor " ++ cidStr e' ++ " = NULL;"
+                   , ind n ++ retTyS ++ " " ++ tmpNm ++ " = " ++ callExpr ++ ";" ]
+                   ++ [ ind n ++ emitTy vt ++ " " ++ cidStr vv ++ " = " ++ tmpNm ++ ".field" ++ show i ++ ";"
+                      | ((vv, vt), i) <- zip valBnds [0 :: Int ..] ]
+            venv' = M.fromList ((e', CursorTy) : valBnds) `M.union` venv
         bod' <- emitKernelStepWithFlatTree flatFns treeCurV venv' fenv sortFns bod n
         pure (pre ++ bod')
   LetCallT _ bnds rator rnds bod -> do
@@ -1790,30 +2157,34 @@ emitTail isDev isVoidLoop tcoCtx venv fenv sortFns tl retTy n = case tl of
     bLines <- emitTail False False tcoCtx venv' fenv sortFns bod retTy n
     if isIter
       then pure $ decls ++
-        [ ind n ++ "uint64_t _gib_iters = (uint64_t)gib_get_iters_param();"
-        , ind n ++ "double *_gib_times = (double *)malloc(_gib_iters * sizeof(double));"
-        , ind n ++ "struct timespec _gib_t0, _gib_t1;"
-        , ind n ++ "double _gib_batch = 0.0;"
-        , ind n ++ "for (uint64_t _gib_it = 0; _gib_it < _gib_iters; _gib_it++) {"
-        , ind n ++ "    clock_gettime(CLOCK_MONOTONIC, &_gib_t0);"
+        [ ind n ++ "{"
+        , ind (n+4) ++ "uint64_t _gib_iters = (uint64_t)gib_get_iters_param();"
+        , ind (n+4) ++ "double *_gib_times = (double *)malloc(_gib_iters * sizeof(double));"
+        , ind (n+4) ++ "struct timespec _gib_t0, _gib_t1;"
+        , ind (n+4) ++ "double _gib_batch = 0.0;"
+        , ind (n+4) ++ "for (uint64_t _gib_it = 0; _gib_it < _gib_iters; _gib_it++) {"
+        , ind (n+8) ++ "clock_gettime(CLOCK_MONOTONIC, &_gib_t0);"
         ] ++ tLines ++
-        [ ind n ++ "    clock_gettime(CLOCK_MONOTONIC, &_gib_t1);"
-        , ind n ++ "    _gib_times[_gib_it] = gib_difftimespecs(&_gib_t0, &_gib_t1);"
-        , ind n ++ "    _gib_batch += _gib_times[_gib_it];"
+        [ ind (n+8) ++ "clock_gettime(CLOCK_MONOTONIC, &_gib_t1);"
+        , ind (n+8) ++ "_gib_times[_gib_it] = gib_difftimespecs(&_gib_t0, &_gib_t1);"
+        , ind (n+8) ++ "_gib_batch += _gib_times[_gib_it];"
+        , ind (n+4) ++ "}"
+        , ind (n+4) ++ "qsort(_gib_times, _gib_iters, sizeof(double), gib_compare_doubles);"
+        , ind (n+4) ++ "printf(\"ITERS: %\" PRIu64 \"\\n\", _gib_iters);"
+        , ind (n+4) ++ "printf(\"SIZE: %\" PRId64 \"\\n\", gib_get_size_param());"
+        , ind (n+4) ++ "printf(\"BATCHTIME: %e\\n\", _gib_batch);"
+        , ind (n+4) ++ "printf(\"SELFTIMED: %e\\n\", _gib_times[_gib_iters / 2]);"
+        , ind (n+4) ++ "free(_gib_times);"
         , ind n ++ "}"
-        , ind n ++ "qsort(_gib_times, _gib_iters, sizeof(double), gib_compare_doubles);"
-        , ind n ++ "printf(\"ITERS: %\" PRIu64 \"\\n\", _gib_iters);"
-        , ind n ++ "printf(\"SIZE: %\" PRId64 \"\\n\", gib_get_size_param());"
-        , ind n ++ "printf(\"BATCHTIME: %e\\n\", _gib_batch);"
-        , ind n ++ "printf(\"SELFTIMED: %e\\n\", _gib_times[_gib_iters / 2]);"
-        , ind n ++ "free(_gib_times);"
         ] ++ bLines
       else pure $ decls ++
-        [ ind n ++ "struct timespec _gib_t0, _gib_t1;"
-        , ind n ++ "clock_gettime(CLOCK_MONOTONIC, &_gib_t0);"
+        [ ind n ++ "{"
+        , ind (n+4) ++ "struct timespec _gib_t0, _gib_t1;"
+        , ind (n+4) ++ "clock_gettime(CLOCK_MONOTONIC, &_gib_t0);"
         ] ++ tLines ++
-        [ ind n ++ "clock_gettime(CLOCK_MONOTONIC, &_gib_t1);"
-        , ind n ++ "printf(\"SELFTIMED: %e\\n\", gib_difftimespecs(&_gib_t0, &_gib_t1));"
+        [ ind (n+4) ++ "clock_gettime(CLOCK_MONOTONIC, &_gib_t1);"
+        , ind (n+4) ++ "printf(\"SELFTIMED: %e\\n\", gib_difftimespecs(&_gib_t0, &_gib_t1));"
+        , ind n ++ "}"
         ] ++ bLines
 
   Switch lbl tr alts mbDef -> do
@@ -2030,6 +2401,46 @@ emitPrim isDev venv _fenv _sortFns bnds prm rnds n =
     PrintSym -> let [a] = rnds in pure [ind n ++ "gib_print_symbol(" ++ emitTriv venv a ++ ");"]
     PrintString s -> pure [ind n ++ "fputs(" ++ show s ++ ", stdout);"]
     ReadInt -> let [(v, _)] = bnds in pure [ind n ++ "GibInt " ++ cidStr v ++ " = 0; scanf(\"%\" SCNd64, &" ++ cidStr v ++ ");"]
+
+    ReadArrayFile mfile ty ->
+      let [(outV, _)] = bnds
+          parseFmt t = case t of
+            IntTy   -> "%ld"
+            FloatTy -> "%f"
+            CharTy  -> "%c"
+            _       -> error ("CodegenCUDALayout: ReadArrayFile unsupported type: " ++ show t)
+          (fnameExpr, lenExpr) = case mfile of
+            Just (fp, i) -> (show fp, show i ++ "LL")
+            Nothing      -> ("gib_read_arrayfile_param()", "(GibInt)gib_read_arrayfile_length_param()")
+          (decls, fmtStr, scanArgs, assignLines) = case ty of
+            IntTy   -> ([ind (n+8) ++ "GibInt _ra_t0;"], "%ld", "&_ra_t0", [ind (n+8) ++ "_ra_elem = _ra_t0;"])
+            FloatTy -> ([ind (n+8) ++ "GibFloat _ra_t0;"], "%f", "&_ra_t0", [ind (n+8) ++ "_ra_elem = _ra_t0;"])
+            CharTy  -> ([ind (n+8) ++ "GibChar _ra_t0;"], "%c", "&_ra_t0", [ind (n+8) ++ "_ra_elem = _ra_t0;"])
+            ProdTy tys ->
+              let ds = [ ind (n+8) ++ emitTy t ++ " _ra_t" ++ show i ++ ";" | (t, i) <- zip tys [0 :: Int ..] ]
+                  fm = unwords (map parseFmt tys)
+                  sa = L.intercalate ", " [ "&_ra_t" ++ show i | (_, i) <- zip tys [0 :: Int ..] ]
+                  as = [ ind (n+8) ++ "_ra_elem.field" ++ show i ++ " = _ra_t" ++ show i ++ ";" | (_, i) <- zip tys [0 :: Int ..] ]
+              in (ds, fm, sa, as)
+            _ -> error ("CodegenCUDALayout: ReadArrayFile unsupported type: " ++ show ty)
+      in pure $
+        [ ind n ++ "GibVector* " ++ cidStr outV ++ " = gib_vector_alloc(" ++ lenExpr ++ ", sizeof(" ++ emitTy ty ++ "));"
+        , ind n ++ "{"
+        , ind (n+4) ++ "FILE *_ra_fp = fopen(" ++ fnameExpr ++ ", \"r\");"
+        , ind (n+4) ++ "if (_ra_fp == NULL) { fprintf(stderr, \"fopen failed\\n\"); exit(1); }"
+        , ind (n+4) ++ "char *_ra_line = NULL; size_t _ra_cap = 0; ssize_t _ra_rd; GibInt _ra_i = 0;"
+        , ind (n+4) ++ "while ((_ra_rd = getline(&_ra_line, &_ra_cap, _ra_fp)) != -1 && _ra_i < (" ++ lenExpr ++ ")) {"
+        , ind (n+8) ++ emitTy ty ++ " _ra_elem;"
+        ] ++ decls ++
+        [ ind (n+8) ++ "sscanf(_ra_line, " ++ show fmtStr ++ ", " ++ scanArgs ++ ");"
+        ] ++ assignLines ++
+        [ ind (n+8) ++ "gib_cuda_vec_set<" ++ emitTy ty ++ ">(" ++ cidStr outV ++ ", _ra_i, _ra_elem);"
+        , ind (n+8) ++ "_ra_i++;"
+        , ind (n+4) ++ "}"
+        , ind (n+4) ++ "if (_ra_line) free(_ra_line);"
+        , ind (n+4) ++ "fclose(_ra_fp);"
+        , ind n ++ "}"
+        ]
 
     _ -> let _ = isDev in
       pure [ind n ++ "/* unhandled prim: " ++ show prm ++ " */"]

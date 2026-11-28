@@ -313,13 +313,22 @@ emitGpuTreeType gtd =
           ] ++ skipRan ++ readScs ++
           [ "            raw->nodes[id] = nd;"
           ] ++ readKids ++
-          [ "            return p;"
+          [ "            return _has_indir ? _after_indir : p;"
           , "        }"
           ]
 
       emitParser = unlines $
         [ "static GibCursor " ++ parseFn ++ "(GibCursor p, " ++ rawStruct ++ " *raw, int32_t *out_id) {"
-        , "    p = gib_host_resolve_indirs(p);"
+        , "    while (*(const GibPackedTag *)p == GIB_REDIRECTION_TAG) {"
+        , "        p = (GibCursor)GIB_UNTAG(gib_cuda_read_uintptr(p + 1));"
+        , "    }"
+        , "    bool _has_indir = false;"
+        , "    GibCursor _after_indir = NULL;"
+        , "    if (*(const GibPackedTag *)p == GIB_INDIRECTION_TAG) {"
+        , "        _has_indir = true;"
+        , "        _after_indir = p + 1 + sizeof(GibTaggedPtr);"
+        , "        p = gib_host_resolve_indirs(p);"
+        , "    }"
         , "    GibPackedTag tag = gib_cuda_read_tag(p);"
         , "    p += 1;"
         , "    int32_t id = " ++ rawStruct ++ "_push(raw);"

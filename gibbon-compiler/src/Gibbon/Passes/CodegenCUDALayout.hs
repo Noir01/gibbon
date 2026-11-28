@@ -2425,12 +2425,18 @@ emitPrim isDev venv _fenv _sortFns bnds prm rnds n =
               in (ds, fm, sa, as)
             _ -> error ("CodegenCUDALayout: ReadArrayFile unsupported type: " ++ show ty)
       in pure $
-        [ ind n ++ "GibVector* " ++ cidStr outV ++ " = gib_vector_alloc(" ++ lenExpr ++ ", sizeof(" ++ emitTy ty ++ "));"
+        [ ind n ++ "GibVector* " ++ cidStr outV ++ " = NULL;"
         , ind n ++ "{"
         , ind (n+4) ++ "FILE *_ra_fp = fopen(" ++ fnameExpr ++ ", \"r\");"
         , ind (n+4) ++ "if (_ra_fp == NULL) { fprintf(stderr, \"fopen failed\\n\"); exit(1); }"
         , ind (n+4) ++ "char *_ra_line = NULL; size_t _ra_cap = 0; ssize_t _ra_rd; GibInt _ra_i = 0;"
-        , ind (n+4) ++ "while ((_ra_rd = getline(&_ra_line, &_ra_cap, _ra_fp)) != -1 && _ra_i < (" ++ lenExpr ++ ")) {"
+        , ind (n+4) ++ "GibInt _ra_len = (" ++ lenExpr ++ ");"
+        , ind (n+4) ++ "if (_ra_len <= 0) {"
+        , ind (n+8) ++ "while ((_ra_rd = getline(&_ra_line, &_ra_cap, _ra_fp)) != -1) { _ra_len++; }"
+        , ind (n+8) ++ "rewind(_ra_fp);"
+        , ind (n+4) ++ "}"
+        , ind (n+4) ++ cidStr outV ++ " = gib_vector_alloc(_ra_len, sizeof(" ++ emitTy ty ++ "));"
+        , ind (n+4) ++ "while ((_ra_rd = getline(&_ra_line, &_ra_cap, _ra_fp)) != -1 && _ra_i < _ra_len) {"
         , ind (n+8) ++ emitTy ty ++ " _ra_elem;"
         ] ++ decls ++
         [ ind (n+8) ++ "sscanf(_ra_line, " ++ show fmtStr ++ ", " ++ scanArgs ++ ");"

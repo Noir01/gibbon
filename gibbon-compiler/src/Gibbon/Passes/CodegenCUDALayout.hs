@@ -486,6 +486,7 @@ data FlatRecKind
   = FlatTailRec
   | FlatBranchBound
       { fbbAccParam :: (Var, Ty)  -- ^ Accumulator parameter (e.g. best :: Float)
+      , fbbCmpPrim  :: Prim       -- ^ Pruning comparison operator (<, <=, >, >=)
       }
   | FlatGeneralRec
   deriving (Show, Eq)
@@ -595,7 +596,9 @@ classifyFlatRec fn extraArgs valRetTy alts
   | not (null extraArgs)
   , let accP@(_, accTy) = last extraArgs
   , accTy == valRetTy
-  , all (isBranchBoundAlt fn (init extraArgs) accP) alts = FlatBranchBound accP
+  , Just cmpLists <- mapM (branchBoundAltCmps fn (init extraArgs) accP) alts
+  , cmpP : _ <- concat cmpLists
+  , all (== cmpP) (concat cmpLists) = FlatBranchBound accP cmpP
   | otherwise = FlatGeneralRec
 
 isTailRecAlt :: Var -> FlatAltInfo -> Bool
@@ -631,26 +634,35 @@ noSelfCall fn = go
       _ -> True
 
 -- | Check if a constructor alt matches the pruned two-child branch-and-bound
--- pattern (like KDTree nnSearch).
-isBranchBoundAlt :: Var -> [(Var, Ty)] -> (Var, Ty) -> FlatAltInfo -> Bool
-isBranchBoundAlt fn fixedArgs _accP alt
-  | M.null (faiChildMap alt) = noSelfCall fn (faiBody alt)
+-- pattern (like KDTree nnSearch) and return the comparison prims used.
+branchBoundAltCmps :: Var -> [(Var, Ty)] -> (Var, Ty) -> FlatAltInfo -> Maybe [Prim]
+branchBoundAltCmps fn fixedArgs _accP alt
+  | M.null (faiChildMap alt) = if noSelfCall fn (faiBody alt) then Just [] else Nothing
   | otherwise = checkBody (faiBody alt)
   where
     childSet = M.keysSet (faiChildMap alt)
     fixedTrivs = map (VarTriv . fst) fixedArgs
 
     checkBody tl = case tl of
-      LetCallT _ _ r _ b -> r /= fn && checkBody b
+      LetCallT _ _ r _ b -> if r /= fn then checkBody b else Nothing
       LetPrimCallT _ _ _ b -> checkBody b
       LetTrivT _ b -> checkBody b
-      LetIfT _ (_, a, b) c -> noSelfCall fn a && noSelfCall fn b && checkBody c
-      IfT _ arm1 arm2 -> isBBArm arm1 && isBBArm arm2
-      _ -> isBBArm tl
+      LetIfT _ (_, a, b) c -> if noSelfCall fn a && noSelfCall fn b then checkBody c else Nothing
+      IfT _ arm1 arm2 -> do
+        c1 <- bbArmCmp arm1
+        c2 <- bbArmCmp arm2
+        Just [c1, c2]
+      _ -> fmap (:[]) (bbArmCmp tl)
 
-    isBBArm tl = case matchBBArm fn childSet fixedTrivs tl of
-      Just _  -> True
-      Nothing -> False
+    bbArmCmp tl = bbCmpPrim <$> matchBBArm fn childSet fixedTrivs tl
+
+bbCmpOp :: Prim -> String
+bbCmpOp p = case p of
+  LtP   -> "<"
+  LtEqP -> "<="
+  GtP   -> ">"
+  GtEqP -> ">="
+  _     -> "<"
 
 data BBArmMatch = BBArmMatch
   { bbNearChild :: Var
@@ -772,14 +784,15 @@ emitFlatTreeFn fenv gpuTrees flatFns sortFns ftf = do
         , "}"
         ]
 
-    FlatBranchBound (accV, accTy) -> do
+    FlatBranchBound (accV, accTy) cmpP -> do
       let fixedArgs = init (ftfExtraArgs ftf)
           fixedTrivs = map (VarTriv . fst) fixedArgs
+          cmpOpStr = bbCmpOp cmpP
       caseBlocks <- concat <$> mapM (\alt -> do
         let scLines = concatMap emitFieldRead (faiScalarBinds alt)
             venv'   = M.fromList [ (v, scalarKindToTy sk) | (v, sk, _) <- faiScalarBinds alt ] `M.union` venv0
         bodyLines <- if M.null (faiChildMap alt)
-                     then emitFlatBBLeafBody accV venv' fenv sortFns (faiBody alt) 16
+                     then emitFlatBBLeafBody accV cmpOpStr venv' fenv sortFns (faiBody alt) 16
                      else emitFlatBBNodeBody (ftfName ftf) accV (faiChildMap alt) fixedTrivs emitChildExpr venv' fenv sortFns (faiBody alt) 16
         pure $ [ "            case " ++ show (faiTag alt) ++ ": {" ] ++ scLines ++ bodyLines ++ [ "                break;", "            }" ]
         ) (ftfAlts ftf)
@@ -877,14 +890,14 @@ emitFlatTailRecBody fn extraArgs childMap emitChildExpr venv fenv sortFns tl n =
   ErrT msg -> pure [ind n ++ "/* err: " ++ msg ++ " */ return 0;"]
   _ -> pure [ind n ++ "return 0;"]
 
-emitFlatBBLeafBody :: Var -> VEnv -> FEnv -> S.Set Var -> Tail -> Int -> PassM [String]
-emitFlatBBLeafBody accV venv fenv sortFns tl n = case tl of
+emitFlatBBLeafBody :: Var -> String -> VEnv -> FEnv -> S.Set Var -> Tail -> Int -> PassM [String]
+emitFlatBBLeafBody accV cmpOpStr venv fenv sortFns tl n = case tl of
   RetValsT [_, valT] ->
     pure [ ind n ++ cidStr accV ++ " = " ++ emitTriv venv valT ++ ";"
          , ind n ++ "bool _found = false;"
          , ind n ++ "while (_sp > 0) {"
          , ind n ++ "    --_sp;"
-         , ind n ++ "    if (_stk_bound[_sp] < " ++ cidStr accV ++ ") {"
+         , ind n ++ "    if (_stk_bound[_sp] " ++ cmpOpStr ++ " " ++ cidStr accV ++ ") {"
          , ind n ++ "        _gib_idx = _stk_node[_sp];"
          , ind n ++ "        _found = true;"
          , ind n ++ "        break;"
@@ -898,27 +911,27 @@ emitFlatBBLeafBody accV venv fenv sortFns tl n = case tl of
         callExpr = cidStr rator ++ "(" ++ argsStr ++ ")"
         venv' = M.fromList bnds `M.union` venv
     pre <- emitSimpleCallBind bnds rator callExpr fenv n
-    bod' <- emitFlatBBLeafBody accV venv' fenv sortFns bod n
+    bod' <- emitFlatBBLeafBody accV cmpOpStr venv' fenv sortFns bod n
     pure (pre ++ bod')
   LetPrimCallT bnds prm rnds bod -> do
     let venv' = M.fromList bnds `M.union` venv
     pre  <- emitPrim True venv fenv sortFns bnds prm rnds n
-    bod' <- emitFlatBBLeafBody accV venv' fenv sortFns bod n
+    bod' <- emitFlatBBLeafBody accV cmpOpStr venv' fenv sortFns bod n
     pure (pre ++ bod')
   LetTrivT (v, ty, tr) bod -> do
     let venv' = M.insert v ty venv
-    bod' <- emitFlatBBLeafBody accV venv' fenv sortFns bod n
+    bod' <- emitFlatBBLeafBody accV cmpOpStr venv' fenv sortFns bod n
     pure ((ind n ++ emitTy ty ++ " " ++ cidStr v ++ " = " ++ emitTriv venv tr ++ ";") : bod')
   LetIfT bnds (tst, conT, elsT) bod -> do
     let decls = [ ind n ++ emitTy ty ++ " " ++ cidStr v ++ ";" | (v, ty) <- bnds ]
         venv' = M.fromList bnds `M.union` venv
     cLines <- emitTail True False Nothing venv fenv sortFns (rewriteReturns conT bnds) (ProdTy (map snd bnds)) (n + 4)
     eLines <- emitTail True False Nothing venv fenv sortFns (rewriteReturns elsT bnds) (ProdTy (map snd bnds)) (n + 4)
-    bLines <- emitFlatBBLeafBody accV venv' fenv sortFns bod n
+    bLines <- emitFlatBBLeafBody accV cmpOpStr venv' fenv sortFns bod n
     pure $ decls ++ [ind n ++ "if (" ++ emitTriv venv tst ++ ") {"] ++ cLines ++ [ind n ++ "} else {"] ++ eLines ++ [ind n ++ "}"] ++ bLines
   IfT tst conT elsT -> do
-    cLines <- emitFlatBBLeafBody accV venv fenv sortFns conT (n + 4)
-    eLines <- emitFlatBBLeafBody accV venv fenv sortFns elsT (n + 4)
+    cLines <- emitFlatBBLeafBody accV cmpOpStr venv fenv sortFns conT (n + 4)
+    eLines <- emitFlatBBLeafBody accV cmpOpStr venv fenv sortFns elsT (n + 4)
     pure $ [ind n ++ "if (" ++ emitTriv venv tst ++ ") {"] ++ cLines ++ [ind n ++ "} else {"] ++ eLines ++ [ind n ++ "}"]
   _ -> pure [ind n ++ "return " ++ cidStr accV ++ ";"]
 
